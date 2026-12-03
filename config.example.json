@@ -1,0 +1,86 @@
+{
+  "database": "data/ledger.sqlite3",
+  "activitywatch": {
+    "base_url": "http://127.0.0.1:5600",
+    "hostname": "",
+    "api_key": "",
+    "timeout": 3,
+    "afk_timeout_seconds": 180
+  },
+  "poll_seconds": 10,
+  "work": {
+    "processes": ["Code.exe", "Cursor.exe", "pycharm64.exe", "ida64.exe", "WindowsTerminal.exe", "Obsidian.exe", "zotero.exe", "SumatraPDF.exe"],
+    "domains": ["learn.microsoft.com", "docs.python.org", "developer.mozilla.org", "arxiv.org", "acm.org", "usenix.org", "github.com"],
+    "title_rules": [
+      {"domain": "bilibili.com", "pattern": "教程|源码|编译原理|操作系统|计算机网络|tutorial|source code"}
+    ]
+  },
+  "distraction": {
+    "processes": ["steam.exe", "EpicGamesLauncher.exe"],
+    "domains": ["bilibili.com", "zhihu.com", "weibo.com", "douyin.com"]
+  },
+  "privacy": {
+    "exclude_processes": ["WeChat.exe", "Weixin.exe", "QQ.exe", "QQNT.exe", "TIM.exe", "1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"],
+    "exclude_domains": [],
+    "browser_processes": {
+      "chrome.exe": "chrome",
+      "msedge.exe": "edge",
+      "firefox.exe": "firefox",
+      "brave.exe": "brave",
+      "opera.exe": "opera",
+      "vivaldi.exe": "vivaldi",
+      "chromium.exe": "chromium",
+      "zen.exe": "zen",
+      "floorp.exe": "floorp"
+    }
+  },
+  "capture": {
+    "enabled": true,
+    "interval_minutes": 8,
+    "max_edge": 1280,
+    "jpeg_quality": 70,
+    "ignore_overlay_processes": []
+  },
+  "triggers": {
+    "focus_minutes": 45,
+    "away_minutes": 4,
+    "distraction_seconds": 90,
+    "recall_cooldown_minutes": 15,
+    "recall_penalty_mode": "minutes",
+    "recall_penalty_value": 5
+  },
+  "llm": {
+    "api_protocol": "openai",
+    "base_url": "https://api.kimi.com/coding/v1",
+    "api_key": "",
+    "model": "k3-256k",
+    "timeout": 90,
+    "user_agent": ""
+  },
+  "scoring": {
+    "pass_score": 80,
+    "partial_score": 50,
+    "pass_ratio": 1.0,
+    "partial_ratio": 0.6,
+    "fail_ratio": 0.25,
+    "skip_ratio": 0.1,
+    "fallback_ratio": 0.25
+  },
+  "reward": {
+    "unit": "积分",
+    "amount_per_hour": 10,
+    "presets": [
+      {"name": "刷视频 / 娱乐 15 分钟", "cost": 5},
+      {"name": "刷视频 / 娱乐 30 分钟", "cost": 10},
+      {"name": "咖啡 / 奶茶 / 小零食", "cost": 15},
+      {"name": "外卖加餐 / 看场电影", "cost": 50},
+      {"name": "心愿单小件 / Steam 游戏", "cost": 150}
+    ]
+  },
+  "journal": {
+    "enabled": false,
+    "directory": "",
+    "filename_format": "%Y-%m-%d.md",
+    "section_heading": "## 工作复盘"
+  }
+}
