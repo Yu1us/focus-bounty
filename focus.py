@@ -1,8 +1,43 @@
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time as wall_time, timedelta
 
 from aw_tracker import Span
 from config import Triggers
+
+
+def logical_day(timestamp: float, day_start_hour: int) -> date:
+    return (datetime.fromtimestamp(timestamp) - timedelta(hours=day_start_hour)).date()
+
+
+def logical_day_start(day: date, day_start_hour: int) -> float:
+    return datetime.combine(day, wall_time(hour=day_start_hour)).timestamp()
+
+
+def split_by_day(work: list[Span], cutoff: float,
+                 day_start_hour: int) -> tuple[list[tuple[date, float, list[Span]]], list[Span]]:
+    previous: dict[date, tuple[float, list[Span]]] = {}
+    current: list[Span] = []
+    for span in work:
+        if span.end <= span.start:
+            continue
+        cursor = span.start
+        while cursor < span.end and cursor < cutoff:
+            day = logical_day(cursor, day_start_hour)
+            next_boundary = logical_day_start(day + timedelta(days=1), day_start_hour)
+            if next_boundary <= cursor:
+                break
+            stop = min(span.end, cutoff, next_boundary)
+            if stop > cursor:
+                bucket = previous.setdefault(day, (min(cutoff, next_boundary), []))
+                bucket[1].append(replace(span, start=cursor, end=stop))
+            cursor = stop
+        if span.end > cutoff:
+            start = max(span.start, cutoff)
+            if span.end > start:
+                current.append(replace(span, start=start, end=span.end))
+    ordered = [(day, boundary, spans) for day, (boundary, spans) in sorted(previous.items())]
+    return ordered, current
 
 
 @dataclass(frozen=True)

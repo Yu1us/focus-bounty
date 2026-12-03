@@ -21,7 +21,7 @@ from typing import TypeVar
 
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import BonusPreset, DEFAULT_CONFIG, RewardPreset, Settings, load_config
-from focus import Block, build_block, recall_penalty
+from focus import Block, build_block, logical_day, logical_day_start, recall_penalty, split_by_day
 from journal import append_entry as append_journal_entry, daily_note_path
 from ledger import Ledger, amount_text
 from llm_client import Grade, LLMClient, LLMError, Question
@@ -74,6 +74,7 @@ class App:
         self.next_poll = 0.0
         self.next_capture = 0.0
         self.frames: deque[tuple[float, bytes]] = deque(maxlen=4)
+        self.deferred_notices: list[tuple[str, str]] = []
         self.latest: Snapshot | None = None
         self.aw_problem = ""
         self.quiz: Quiz | None = None
@@ -204,7 +205,51 @@ class App:
 
         self._background(read, complete, failure)
 
+    def _rollover_if_needed(self, snapshot: Snapshot) -> Snapshot:
+        triggers = self.settings.triggers
+        cutoff = logical_day_start(logical_day(snapshot.now, triggers.day_start_hour), triggers.day_start_hour)
+        if self.checkpoint.anchor >= cutoff:
+            return snapshot
+        previous_days, current_work = split_by_day(snapshot.work, cutoff, triggers.day_start_hour)
+        min_seconds = triggers.day_rollover_min_seconds
+        for day, boundary, spans in previous_days:
+            block = build_block(spans)
+            if not block:
+                continue
+            net_seconds = max(0.0, block.raw_seconds - self.checkpoint.deduction)
+            if net_seconds >= min_seconds:
+                comment = f"跨日自动暂存（{day.isoformat()}），可补测或保底入账"
+                record_id = self.ledger.save_pending(
+                    block, "day_rollover", self.checkpoint, next_anchor=boundary, comment=comment
+                )
+                self.checkpoint = replace(self.checkpoint, anchor=boundary, deduction=0)
+                notice = (
+                    "跨日未结算已暂存",
+                    f"#{record_id} {day.isoformat()} 残余 {net_seconds / 60:.1f} 分钟已存为待验证，可补测或保底入账。",
+                )
+                if snapshot.active:
+                    self.ui.notify(*notice)
+                else:
+                    log.info("%s | %s", *notice)
+                    self.deferred_notices.append(notice)
+            else:
+                self.ledger.advance_anchor(self.checkpoint, boundary)
+                self.checkpoint = replace(self.checkpoint, anchor=boundary, deduction=0)
+                log.info("跨日忽略短残余区块 | %s 净专注 %.1f 分钟（低于 %.1f 分钟阈值）",
+                         day.isoformat(), net_seconds / 60, min_seconds / 60)
+        if self.checkpoint.anchor < cutoff:
+            self.ledger.advance_anchor(self.checkpoint, cutoff)
+            self.checkpoint = replace(self.checkpoint, anchor=cutoff, deduction=0)
+        self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= cutoff), maxlen=4)
+        return replace(snapshot, work=current_work)
+
     def _observe(self, snapshot: Snapshot) -> None:
+        if not self.quiz and not self.ui.modal:
+            snapshot = self._rollover_if_needed(snapshot)
+            if snapshot.active and self.deferred_notices:
+                notices, self.deferred_notices = self.deferred_notices, []
+                for title, message in notices:
+                    self.ui.notify(title, message)
         self.latest = snapshot
         block = build_block(snapshot.work)
         progress = max(0, (block.raw_seconds if block else 0) - self.checkpoint.deduction)
@@ -445,8 +490,19 @@ class App:
         if self.quiz:
             raise ValueError("先完成当前验收")
         pending = self.ledger.pending(record_id)
-        self._start_quiz(Quiz(f"补测 · #{record_id}", pending.trace, pending.id,
-                              questions=pending.questions, answers=pending.answers, show_loading=True))
+        self._start_quiz(
+            Quiz(
+                f"补测 · #{record_id}",
+                pending.trace,
+                pending.id,
+                questions=pending.questions,
+                answers=pending.answers,
+                show_loading=True,
+                started_at=pending.started_at,
+                ended_at=pending.ended_at,
+                raw_seconds=pending.raw_seconds,
+            )
+        )
 
     def _ask_retry(self) -> None:
         if self.quiz:

@@ -60,6 +60,9 @@ class Pending:
     trace: list[dict[str, str | float]]
     questions: list[Question]
     answers: list[str]
+    started_at: float
+    ended_at: float
+    raw_seconds: float
 
 
 def amount_text(cents: int) -> str:
@@ -95,29 +98,42 @@ class Ledger:
         with self.db:
             self.db.execute("UPDATE tracking SET last_recall_at = ?, last_signal = ? WHERE id = 1", (fired_at, signal))
 
+    def advance_anchor(self, checkpoint: Checkpoint, new_anchor: float) -> None:
+        with self.db:
+            update = self.db.execute("UPDATE tracking SET anchor = ?, deduction_seconds = 0 "
+                                     "WHERE id = 1 AND anchor = ?", (new_anchor, checkpoint.anchor))
+            if update.rowcount != 1:
+                raise ValueError("追踪起点已被其他操作更新")
+
     def save_pending(self, block: Block, trigger: str, checkpoint: Checkpoint | None = None,
-                     questions: list[Question] | None = None, answers: list[str] | None = None) -> int:
+                     questions: list[Question] | None = None, answers: list[str] | None = None,
+                     *, next_anchor: float | None = None, comment: str = "") -> int:
         with self.db:
             if checkpoint:
+                target_anchor = block.end if next_anchor is None else next_anchor
                 update = self.db.execute("UPDATE tracking SET anchor = ?, deduction_seconds = 0 "
-                                         "WHERE id = 1 AND anchor = ?", (block.end, checkpoint.anchor))
+                                         "WHERE id = 1 AND anchor = ?", (target_anchor, checkpoint.anchor))
                 if update.rowcount != 1:
                     raise ValueError("该工作区块已结算")
             result = self.db.execute(
                 """INSERT INTO work (kind, trigger_type, status, started_at, ended_at, raw_seconds,
-                   deduction_seconds, main_app, trace, questions, answers)
-                   VALUES ('settlement', ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   deduction_seconds, main_app, trace, questions, answers, comment)
+                   VALUES ('settlement', ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (trigger, block.start, block.end, block.raw_seconds, checkpoint.deduction if checkpoint else 0,
-                 block.main_app, serialize(block.trace), serialize(questions or []), serialize(answers or [])),
+                 block.main_app, serialize(block.trace), serialize(questions or []), serialize(answers or []), comment),
             )
         return result.lastrowid
 
     def pending(self, record_id: int) -> Pending:
-        row = self.db.execute("SELECT id, trace, questions, answers FROM work WHERE id = ? AND status = 'pending'",
-                              (record_id,)).fetchone()
+        row = self.db.execute(
+            "SELECT id, trace, questions, answers, started_at, ended_at, raw_seconds "
+            "FROM work WHERE id = ? AND status = 'pending'",
+            (record_id,),
+        ).fetchone()
         if row is None:
             raise ValueError(f"找不到待验证账目 #{record_id}")
-        return Pending(row["id"], json.loads(row["trace"]), json.loads(row["questions"]), json.loads(row["answers"]))
+        return Pending(row["id"], json.loads(row["trace"]), json.loads(row["questions"]), json.loads(row["answers"]),
+                       row["started_at"], row["ended_at"], row["raw_seconds"])
 
     def pending_text(self) -> str:
         rows = self.db.execute("SELECT id, ended_at, raw_seconds, main_app, comment FROM work "

@@ -50,6 +50,9 @@ class Triggers:
     cooldown: float
     penalty_mode: str
     penalty_value: float
+    max_away_recall_seconds: float = 3600.0
+    day_start_hour: int = 4
+    day_rollover_min_seconds: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,13 @@ def number(data: dict[str, object], key: str, low: float, high: float) -> float:
     return float(value)
 
 
+def integer(data: dict[str, object], key: str, low: int, high: int) -> int:
+    value = data[key]
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{key} 必须是 {low} 至 {high} 之间的整数")
+    return value
+
+
 def names(data: dict[str, object], key: str) -> frozenset[str]:
     values = data[key]
     if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
@@ -193,6 +203,21 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
     penalty = string(triggers, "recall_penalty_mode")
     if penalty not in {"minutes", "ratio"}:
         raise ValueError("recall_penalty_mode 必须为 minutes 或 ratio")
+    max_away_recall = (
+        number(triggers, "max_away_recall_minutes", 0, 1440) * 60
+        if "max_away_recall_minutes" in triggers and triggers["max_away_recall_minutes"] is not None
+        else 3600.0
+    )
+    day_start_hour = (
+        integer(triggers, "day_start_hour", 0, 23)
+        if "day_start_hour" in triggers and triggers["day_start_hour"] is not None
+        else 4
+    )
+    day_rollover_min = (
+        number(triggers, "day_rollover_min_minutes", 0, 1440) * 60
+        if "day_rollover_min_minutes" in triggers and triggers["day_rollover_min_minutes"] is not None
+        else 300.0
+    )
     llm = object_value(data["llm"], "llm")
     protocol = string(llm, "api_protocol").casefold()
     if protocol not in {"openai", "anthropic"}:
@@ -254,7 +279,8 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
                  number(triggers, "away_minutes", 0.01, 1440) * 60,
                  number(triggers, "distraction_seconds", 1, 86400),
                  number(triggers, "recall_cooldown_minutes", 0, 1440) * 60,
-                 penalty, number(triggers, "recall_penalty_value", 0, 1 if penalty == "ratio" else 1440)),
+                 penalty, number(triggers, "recall_penalty_value", 0, 1 if penalty == "ratio" else 1440),
+                 max_away_recall, day_start_hour, day_rollover_min),
         LLMSettings(protocol, endpoint(llm), header(llm, "api_key") or os.getenv("KIMI_API_KEY", ""),
                     string(llm, "model"), number(llm, "timeout", 0.1, 600),
                     header(llm, "user_agent") if "user_agent" in llm else ""),

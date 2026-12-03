@@ -248,7 +248,10 @@ class AWTracker:
         recall = None
         if current.kind == "work" and active and len(raw_afk) > 1:
             away = raw_afk[-2]
-            if (away.data.get("status") == "afk" and afk.start - away.start >= triggers.away_seconds
+            away_duration = afk.start - away.start
+            within_max_away = (triggers.max_away_recall_seconds <= 0
+                               or away_duration < triggers.max_away_recall_seconds)
+            if (away.data.get("status") == "afk" and away_duration >= triggers.away_seconds and within_max_away
                     and away.end >= afk.start - 6 and now - afk.start <= self.settings.poll_seconds * 2 + 5
                     and since <= away.start + 1.5):
                 recall = ("afk_return", away.start)

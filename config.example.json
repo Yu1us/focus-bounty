@@ -44,10 +44,13 @@
   "triggers": {
     "focus_minutes": 45,
     "away_minutes": 4,
+    "max_away_recall_minutes": 60,
     "distraction_seconds": 90,
     "recall_cooldown_minutes": 15,
     "recall_penalty_mode": "minutes",
-    "recall_penalty_value": 5
+    "recall_penalty_value": 5,
+    "day_start_hour": 4,
+    "day_rollover_min_minutes": 5
   },
   "llm": {
     "api_protocol": "openai",
