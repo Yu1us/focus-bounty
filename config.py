@@ -1,0 +1,267 @@
+from dataclasses import dataclass
+from decimal import Decimal
+import json
+import math
+import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_CONFIG = ROOT / "config.json"
+
+
+@dataclass(frozen=True)
+class WatchSettings:
+    base_url: str
+    hostname: str
+    api_key: str
+    timeout: float
+    afk_timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class Rules:
+    work_apps: frozenset[str]
+    work_domains: frozenset[str]
+    work_titles: tuple[tuple[str, re.Pattern[str]], ...]
+    distraction_apps: frozenset[str]
+    distraction_domains: frozenset[str]
+    excluded_apps: frozenset[str]
+    excluded_domains: frozenset[str]
+    browsers: dict[str, str]
+
+
+@dataclass(frozen=True)
+class CaptureSettings:
+    enabled: bool
+    interval: float
+    max_edge: int
+    jpeg_quality: int
+    ignore_overlay_processes: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Triggers:
+    focus_seconds: float
+    away_seconds: float
+    distraction_seconds: float
+    cooldown: float
+    penalty_mode: str
+    penalty_value: float
+
+
+@dataclass(frozen=True)
+class LLMSettings:
+    api_protocol: str
+    base_url: str
+    api_key: str
+    model: str
+    timeout: float
+    user_agent: str
+
+
+@dataclass(frozen=True)
+class Scoring:
+    pass_score: float
+    partial_score: float
+    pass_ratio: float
+    partial_ratio: float
+    fail_ratio: float
+    skip_ratio: float
+    fallback_ratio: float
+
+    def result(self, score: float) -> tuple[str, float]:
+        if score >= self.pass_score:
+            return "passed", self.pass_ratio
+        if score >= self.partial_score:
+            return "partial", self.partial_ratio
+        return "failed", self.fail_ratio
+
+
+@dataclass(frozen=True)
+class RewardPreset:
+    name: str
+    cost: Decimal
+
+
+@dataclass(frozen=True)
+class BonusPreset:
+    name: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class JournalSettings:
+    enabled: bool = False
+    directory: Path | None = None
+    filename_format: str = "%Y-%m-%d.md"
+    section_heading: str = "## 工作复盘"
+
+
+@dataclass(frozen=True)
+class Settings:
+    database: Path
+    aw: WatchSettings
+    poll_seconds: float
+    rules: Rules
+    capture: CaptureSettings
+    triggers: Triggers
+    llm: LLMSettings
+    scoring: Scoring
+    reward_unit: str
+    reward_per_hour: Decimal
+    reward_presets: tuple[RewardPreset, ...] = ()
+    bonus_presets: tuple[BonusPreset, ...] = ()
+    journal: JournalSettings = JournalSettings()
+
+
+def object_value(value: object, key: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} 必须是 JSON 对象")
+    return value
+
+
+def string(data: dict[str, object], key: str, *, empty: bool = False) -> str:
+    value = data[key]
+    if not isinstance(value, str) or (not empty and not value.strip()):
+        raise ValueError(f"{key} 必须是字符串")
+    return value.strip()
+
+
+def header(data: dict[str, object], key: str) -> str:
+    value = string(data, key, empty=True)
+    if any(not 32 <= ord(char) <= 126 for char in value):
+        raise ValueError(f"{key} 必须是单行 ASCII 文本")
+    return value
+
+
+def number(data: dict[str, object], key: str, low: float, high: float) -> float:
+    value = data[key]
+    if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
+        raise ValueError(f"{key} 必须在 {low:g} 至 {high:g} 之间")
+    return float(value)
+
+
+def names(data: dict[str, object], key: str) -> frozenset[str]:
+    values = data[key]
+    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError(f"{key} 必须是非空字符串组成的数组")
+    return frozenset(v.strip().casefold().rstrip(".") for v in values)
+
+
+def endpoint(data: dict[str, object], *, loopback: bool = False) -> str:
+    value = string(data, "base_url").rstrip("/")
+    parsed = urlsplit(value)
+    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment or parsed.port == 0
+            or (loopback and not local)
+            or (parsed.scheme != "https" and not (local and parsed.scheme == "http"))):
+        raise ValueError("base_url 必须使用 HTTPS 或本机 HTTP，ActivityWatch 必须使用本机地址")
+    return value
+
+
+def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
+    source = ROOT / "config.example.json" if path == DEFAULT_CONFIG and not path.exists() else path
+    data = object_value(json.loads(source.read_text(encoding="utf-8-sig")), "config")
+    aw = object_value(data["activitywatch"], "activitywatch")
+    work = object_value(data["work"], "work")
+    distraction = object_value(data["distraction"], "distraction")
+    privacy = object_value(data["privacy"], "privacy")
+    browsers = object_value(privacy["browser_processes"], "browser_processes")
+    title_rules = work["title_rules"]
+    if not isinstance(title_rules, list):
+        raise ValueError("work.title_rules 必须是数组")
+    titles = []
+    for value in title_rules:
+        rule = object_value(value, "title_rules")
+        titles.append((string(rule, "domain", empty=True).casefold().rstrip("."),
+                       re.compile(string(rule, "pattern"), re.IGNORECASE)))
+    capture = object_value(data["capture"], "capture")
+    if not isinstance(capture["enabled"], bool):
+        raise ValueError("capture.enabled 必须是布尔值")
+    excluded_apps = names(privacy, "exclude_processes")
+    ignore_overlays = (
+        names(capture, "ignore_overlay_processes")
+        if "ignore_overlay_processes" in capture and capture["ignore_overlay_processes"] is not None
+        else frozenset()
+    )
+    if ignore_overlays & excluded_apps:
+        raise ValueError("capture.ignore_overlay_processes 不能包含 privacy.exclude_processes 中的隐私进程")
+    triggers = object_value(data["triggers"], "triggers")
+    penalty = string(triggers, "recall_penalty_mode")
+    if penalty not in {"minutes", "ratio"}:
+        raise ValueError("recall_penalty_mode 必须为 minutes 或 ratio")
+    llm = object_value(data["llm"], "llm")
+    protocol = string(llm, "api_protocol").casefold()
+    if protocol not in {"openai", "anthropic"}:
+        raise ValueError("api_protocol 必须为 openai 或 anthropic")
+    scoring = object_value(data["scoring"], "scoring")
+    passing = number(scoring, "pass_score", 1, 100)
+    partial = number(scoring, "partial_score", 0, 100)
+    if partial >= passing:
+        raise ValueError("partial_score 必须小于 pass_score")
+    reward = object_value(data["reward"], "reward")
+    raw_presets = reward.get("presets", [])
+    if not isinstance(raw_presets, list):
+        raise ValueError("reward.presets 必须是数组")
+    presets = []
+    for item in raw_presets:
+        entry = object_value(item, "reward.presets")
+        cost = Decimal(str(number(entry, "cost", 0.01, 1_000_000)))
+        if cost.quantize(Decimal("0.01")) != cost:
+            raise ValueError("reward.presets[].cost 最多两位小数")
+        presets.append(RewardPreset(string(entry, "name"), cost))
+    raw_bonuses = reward.get("bonus_presets", [])
+    if not isinstance(raw_bonuses, list):
+        raise ValueError("reward.bonus_presets 必须是数组")
+    bonuses = []
+    for item in raw_bonuses:
+        entry = object_value(item, "reward.bonus_presets")
+        amount = Decimal(str(number(entry, "amount", 0.01, 1_000_000)))
+        if amount.quantize(Decimal("0.01")) != amount:
+            raise ValueError("reward.bonus_presets[].amount 最多两位小数")
+        bonuses.append(BonusPreset(string(entry, "name"), amount))
+    journal = JournalSettings()
+    if "journal" in data and data["journal"] is not None:
+        raw_journal = object_value(data["journal"], "journal")
+        if not isinstance(raw_journal.get("enabled", False), bool):
+            raise ValueError("journal.enabled 必须是布尔值")
+        j_enabled = bool(raw_journal.get("enabled", False))
+        raw_dir = string(raw_journal, "directory", empty=not j_enabled) if "directory" in raw_journal else ""
+        if j_enabled and not raw_dir:
+            raise ValueError("启用 journal 时必须填写 journal.directory")
+        j_dir = (path.parent / raw_dir).resolve() if raw_dir else None
+        j_fmt = string(raw_journal, "filename_format") if "filename_format" in raw_journal else "%Y-%m-%d.md"
+        j_heading = string(raw_journal, "section_heading") if "section_heading" in raw_journal else "## 工作复盘"
+        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading)
+    return Settings(
+        (path.parent / string(data, "database")).resolve(),
+        WatchSettings(endpoint(aw, loopback=True), string(aw, "hostname", empty=True),
+                      header(aw, "api_key"), number(aw, "timeout", 0.1, 60),
+                      number(aw, "afk_timeout_seconds", 1, 3600)),
+        number(data, "poll_seconds", 1, 120),
+        Rules(names(work, "processes"), names(work, "domains"), tuple(titles),
+              names(distraction, "processes"), names(distraction, "domains"),
+              excluded_apps, names(privacy, "exclude_domains"),
+              {key.casefold(): string(browsers, key).casefold() for key in browsers}),
+        CaptureSettings(capture["enabled"], number(capture, "interval_minutes", 0.01, 1440) * 60,
+                        int(number(capture, "max_edge", 128, 4096)),
+                        int(number(capture, "jpeg_quality", 1, 95)),
+                        ignore_overlays),
+        Triggers(number(triggers, "focus_minutes", 0.01, 1440) * 60,
+                 number(triggers, "away_minutes", 0.01, 1440) * 60,
+                 number(triggers, "distraction_seconds", 1, 86400),
+                 number(triggers, "recall_cooldown_minutes", 0, 1440) * 60,
+                 penalty, number(triggers, "recall_penalty_value", 0, 1 if penalty == "ratio" else 1440)),
+        LLMSettings(protocol, endpoint(llm), header(llm, "api_key") or os.getenv("KIMI_API_KEY", ""),
+                    string(llm, "model"), number(llm, "timeout", 0.1, 600),
+                    header(llm, "user_agent") if "user_agent" in llm else ""),
+        Scoring(passing, partial, *(number(scoring, f"{tier}_ratio", 0, 1)
+                                   for tier in ("pass", "partial", "fail", "skip", "fallback"))),
+        string(reward, "unit"), Decimal(str(number(reward, "amount_per_hour", 0, 1_000_000))),
+        tuple(presets),
+        tuple(bonuses),
+        journal,
+    )

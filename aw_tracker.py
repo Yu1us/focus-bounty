@@ -1,0 +1,256 @@
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from bisect import bisect_right
+import json
+import math
+from ntpath import basename
+from time import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from config import Rules, Settings
+
+
+class AWError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@dataclass(frozen=True)
+class Event:
+    start: float
+    end: float
+    data: dict[str, object]
+
+
+@dataclass(frozen=True)
+class Context:
+    app: str
+    title: str
+    kind: str
+    browser: str = ""
+    page_title: str = ""
+    url: str = ""
+    capture_url: str = ""
+
+
+@dataclass(frozen=True)
+class Span:
+    start: float
+    end: float
+    context: Context
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    now: float
+    work: list[Span]
+    current: Context | None
+    active: bool
+    capture_ready: bool
+    has_web: bool
+    recall: tuple[str, float] | None
+
+
+BROWSER_TITLES = (
+    "Google Chrome", "Chromium", "Microsoft Edge", "Mozilla Firefox", "Firefox",
+    "Brave", "Opera", "Opera GX", "Vivaldi", "Zen", "Zen Browser", "Floorp",
+)
+
+
+def domain_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith(f".{domain}")
+
+
+def browser_title_matches(window: str, page: str) -> bool:
+    if not page:
+        return False
+    if window == page:
+        return True
+    return any(window == f"{page}{separator}{suffix}" for separator in (" - ", " — ", " – ")
+               for suffix in BROWSER_TITLES)
+
+
+def classify(data: dict[str, object], rules: Rules, tab: Event | None = None) -> Context:
+    app = basename(str(data.get("app", "")))
+    name = app.casefold()
+    title = str(data.get("title", ""))
+    browser = rules.browsers.get(name, "")
+    unknown = Context(app, title, "neutral", browser)
+    if name in rules.excluded_apps:
+        return unknown
+    if not browser:
+        if name in rules.work_apps:
+            return Context(app, title, "work")
+        if name in rules.distraction_apps:
+            return Context(app, title, "distraction")
+        return unknown
+    if not tab or tab.data.get("incognito") is not False:
+        return unknown
+    page = str(tab.data.get("title", ""))
+    if not browser_title_matches(title, page):
+        return unknown
+    raw_url = str(tab.data.get("url", ""))
+    try:
+        url = urlsplit(raw_url)
+        host = (url.hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return unknown
+    if url.scheme not in {"http", "https"} or not host or url.username is not None:
+        return unknown
+    if any(domain_matches(host, domain) for domain in rules.excluded_domains):
+        return unknown
+    safe_url = urlunsplit((url.scheme, url.netloc, url.path, "", ""))
+    if (any(domain_matches(host, domain) for domain in rules.work_domains)
+            or any((not domain or domain_matches(host, domain)) and pattern.search(page)
+                   for domain, pattern in rules.work_titles)):
+        return Context(app, title, "work", browser, page, safe_url, raw_url)
+    if name in rules.distraction_apps or any(domain_matches(host, domain) for domain in rules.distraction_domains):
+        return Context(app, title, "distraction", browser, page, safe_url)
+    return unknown
+
+
+def bounded(events: list[Event], start: float, end: float) -> list[Event]:
+    result = []
+    for index, event in enumerate(events):
+        left = max(start, event.start)
+        next_start = events[index + 1].start if index + 1 < len(events) else end
+        right = min(end, event.end, next_start)
+        if right > left:
+            result.append(Event(left, right, event.data))
+    return result
+
+
+def contexts(windows: list[Event], web: dict[str, list[Event]], rules: Rules) -> list[Span]:
+    result = []
+    for window in windows:
+        desktop = classify(window.data, rules)
+        if not desktop.browser:
+            result.append(Span(window.start, window.end, desktop))
+            continue
+        tabs = web.get(desktop.browser, [])
+        index = bisect_right(tabs, window.start, key=lambda item: item.end)
+        while index < len(tabs) and tabs[index].start < window.end:
+            tab = tabs[index]
+            result.append(Span(max(window.start, tab.start), min(window.end, tab.end),
+                               classify(window.data, rules, tab)))
+            index += 1
+    return result
+
+
+def active_work(spans: list[Span], afk: list[Event], anchor: float) -> list[Span]:
+    result = []
+    index = 0
+    active = [event for event in afk if event.data.get("status") == "not-afk"]
+    for span in spans:
+        if span.context.kind != "work" or span.end <= anchor:
+            continue
+        while index < len(active) and active[index].end <= span.start:
+            index += 1
+        candidate = index
+        while candidate < len(active) and active[candidate].start < span.end:
+            start = max(span.start, active[candidate].start, anchor)
+            end = min(span.end, active[candidate].end)
+            if end > start:
+                result.append(Span(start, end, span.context))
+            candidate += 1
+    return result
+
+
+class AWTracker:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    def _get(self, path: str):
+        aw = self.settings.aw
+        request = Request(f"{aw.base_url}/api/0/{path}", headers={"Accept": "application/json"})
+        if aw.api_key:
+            request.add_header("Authorization", f"Bearer {aw.api_key}")
+        try:
+            with self.opener.open(request, timeout=aw.timeout) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            exc.close()
+            detail = "请检查本机 API Key，正在重连" if exc.code in {401, 403} else "正在等待重连"
+            raise AWError(f"ActivityWatch HTTP {exc.code}，{detail}") from None
+        except (URLError, OSError, ValueError):
+            raise AWError("ActivityWatch 无响应，正在等待重连") from None
+
+    def _events(self, bucket: str, start: float, end: float) -> list[Event]:
+        query = urlencode({"start": datetime.fromtimestamp(start, timezone.utc).isoformat(),
+                           "end": datetime.fromtimestamp(end, timezone.utc).isoformat()})
+        rows = self._get(f"buckets/{quote(bucket, safe='')}/events?{query}")
+        try:
+            result = []
+            for row in rows:
+                timestamp = datetime.fromisoformat(row["timestamp"])
+                duration = float(row["duration"])
+                if timestamp.tzinfo is None or duration < 0 or not math.isfinite(duration):
+                    raise ValueError("invalid AW interval")
+                if not isinstance(row["data"], dict):
+                    raise ValueError("invalid AW event data")
+                result.append(Event(timestamp.timestamp(), timestamp.timestamp() + duration, row["data"]))
+            return sorted(result, key=lambda event: event.start)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            raise AWError("ActivityWatch 返回了无法解析的事件") from None
+
+    def poll(self, anchor: float) -> Snapshot:
+        rules = self.settings.rules
+        host = self.settings.aw.hostname or str(self._get("info")["hostname"])
+        buckets = {key.casefold(): key for key in self._get("buckets/")}
+        window_id = buckets.get(f"aw-watcher-window_{host}".casefold())
+        afk_id = buckets.get(f"aw-watcher-afk_{host}".casefold())
+        if not window_id or not afk_id:
+            raise AWError("ActivityWatch 已连接，正在等待窗口及 AFK watcher 产生数据")
+
+        now = time()
+        triggers = self.settings.triggers
+        lookback = min(anchor, now - max(300, triggers.away_seconds + 30, triggers.distraction_seconds + 30))
+        raw_windows = self._events(window_id, lookback, now)
+        raw_afk = self._events(afk_id, lookback, now)
+        web = {}
+        for browser in set(rules.browsers.values()):
+            bucket = buckets.get(f"aw-watcher-web-{browser}_{host}".casefold())
+            if bucket:
+                web[browser] = self._events(bucket, lookback, now)
+
+        spans = contexts(bounded(raw_windows, lookback, now),
+                         {key: bounded(events, lookback, now) for key, events in web.items()}, rules)
+        work = active_work(spans, bounded(raw_afk, lookback, now), anchor)
+        if not raw_windows or not raw_afk:
+            return Snapshot(now, work, None, False, False, bool(web), None)
+        window, afk = raw_windows[-1], raw_afk[-1]
+        active = (afk.data.get("status") == "not-afk"
+                  and now - afk.end <= self.settings.aw.afk_timeout_seconds + 5)
+        if now - window.end > 6:
+            return Snapshot(now, work, None, active, False, bool(web), None)
+
+        browser = rules.browsers.get(basename(str(window.data.get("app", ""))).casefold(), "")
+        recent_tabs = web.get(browser, [])
+        latest_tab = recent_tabs[-1] if recent_tabs and now - recent_tabs[-1].end <= 95 else None
+        current = classify(window.data, rules, latest_tab)
+        since = max(window.start, latest_tab.start) if latest_tab else window.start
+        if current.kind == "distraction" and active:
+            for span in reversed(spans):
+                if span.end <= since - 1.5 or span.context.kind != "distraction":
+                    break
+                since = min(since, span.start)
+            since = max(since, afk.start)
+            if now - since >= triggers.distraction_seconds:
+                return Snapshot(now, work, current, active, False, bool(web), ("distraction", since))
+
+        recall = None
+        if current.kind == "work" and active and len(raw_afk) > 1:
+            away = raw_afk[-2]
+            if (away.data.get("status") == "afk" and afk.start - away.start >= triggers.away_seconds
+                    and away.end >= afk.start - 6 and now - afk.start <= self.settings.poll_seconds * 2 + 5
+                    and since <= away.start + 1.5):
+                recall = ("afk_return", away.start)
+        ready = active and now - afk.end <= 15 and current.kind == "work"
+        return Snapshot(now, work, current, active, ready, bool(web), recall)
