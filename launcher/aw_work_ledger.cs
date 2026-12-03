@@ -83,7 +83,7 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
-        const string workDir = @"D:\Project\Life\work-ledger";
+        const string workDir = @"__PROJECT_DIR__";
         string pythonw = Path.Combine(workDir, @".venv\Scripts\pythonw.exe");
         string script = Path.Combine(workDir, "main.py");
         string config = Path.Combine(workDir, "config.json");

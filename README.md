@@ -1,77 +1,295 @@
-# 工作记账助手
+<div align="center">
 
-Windows 后台托盘程序。它从本机 ActivityWatch 读取工作轨迹，按 Kimi 验收结果折算工时和奖励，并将账目写入 SQLite。
+# Focus Bounty
 
-## Windows 安装与首日联调
+**An anti-procrastination, privacy-first Windows focus tracker that turns AI-verified deep work into spendable rewards.**
 
-1. 安装并启动 [ActivityWatch Windows 版](https://activitywatch.net/downloads/)。从 [官方入门页](https://docs.activitywatch.net/en/latest/getting-started.html#install-the-browser-extension) 安装与你使用的浏览器对应的 `aw-watcher-web`，并启用扩展。打开 `http://127.0.0.1:5600`，在原始数据页确认有窗口、AFK 和浏览器事件。Firefox 首次运行要在扩展中同意记录。默认 AFK 超时为 180 秒。若在 ActivityWatch 中调整过，把 `activitywatch.afk_timeout_seconds` 改成相同值。
-2. 安装带 Tcl/Tk 的 [Python 3.11 或更新版本](https://www.python.org/downloads/windows/)。在 PowerShell 中运行以下命令。`Copy-Item` 用于首次创建配置。
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-   ```powershell
-   Set-Location 'D:\Project\Life\work-ledger'
-   py -3 -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   Copy-Item config.example.json config.json
-   notepad config.json
-   ```
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](https://github.com/Yu1us/focus-bounty)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/downloads/windows/)
+[![Powered by ActivityWatch](https://img.shields.io/badge/Tracker-ActivityWatch-2EA44F?style=flat-square)](https://activitywatch.net/)
+[![Storage: Local SQLite](https://img.shields.io/badge/Storage-Local%20SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)](#privacy-first--local-first-architecture)
+[![Screenshots: RAM-Only](https://img.shields.io/badge/Screenshots-RAM--Only%20(Zero%20Disk)-8A2BE2?style=flat-square)](#privacy-first--local-first-architecture)
+[![LLM: OpenAI / Anthropic Compatible](https://img.shields.io/badge/LLM-OpenAI%20%2F%20Anthropic%20Compatible-F59E0B?style=flat-square)](#3-configure-your-llm-endpoint)
 
-3. 填写 `llm.api_key`，也可以通过当前进程的 `KIMI_API_KEY` 环境变量提供。按所用 API Key 选择端点和模型。
+[Why Focus Bounty](#why-focus-bounty) · [How It Works](#how-it-works) · [Comparison](#how-it-compares) · [Privacy Architecture](#privacy-first--local-first-architecture) · [Quick Start](#quick-start-windows) · [Companion Game](#recommended-companion-little-writer-desktop-companion-demo) · [FAQ](#faq)
 
-   | 接口 | `api_protocol` | `base_url` | `model` 示例 |
-   |---|---|---|---|
-   | Kimi Code 国内 | `openai` | `https://api.kimi.com/coding/v1` | `k3-256k` |
-   | Kimi Code 国内 | `anthropic` | `https://api.kimi.com/coding/` | `k3-256k` |
-   | Kimi 开放平台国内 | `openai` | `https://api.moonshot.cn/v1` | `kimi-k3` |
+</div>
 
-   `user_agent` 留空时使用 `WorkLedger-Windows/1.0`。自定义时填写实际客户端标识。Kimi Code 的会员权限面向编程场景，能否接受此应用的请求以账户实测为准。用于产品集成时，官方提供独立的开放平台 Key。修改配置后重启本程序。 [Kimi Code 接入文档](https://www.kimi.com/code/docs/#api-接入) · [Kimi 开放平台 API 文档](https://platform.kimi.com/docs/api/chat)
+---
 
-4. 先运行离线联调，在弹窗回答 `SUM`，查看约 12 分钟和 2 积分是否入账。然后运行 Kimi 联调，确认模型出题和评分。两次联调共用独立的 `data/ledger.test.sqlite3`，证据是模拟轨迹和程序绘制的样例 JPEG。
+**Focus Bounty** is an open-source, local-first Windows system tray app designed for **anti-procrastination, ADHD-friendly gamified self-discipline, and privacy-conscious builders**. Built on top of [ActivityWatch](https://activitywatch.net/) and multimodal LLMs (Kimi, OpenAI, Anthropic, or local Ollama/LM Studio endpoints), it eliminates **"fake focus" (window-camping)** by verifying real comprehension at the end of each focus block, minting spendable reward points ("bounty") into a local SQLite ledger, and pulling you back when distractions strike—while keeping all screenshots strictly in RAM and never writing them to disk.
 
-   ```powershell
-   .\.venv\Scripts\python.exe main.py --test-quiz --offline
-   .\.venv\Scripts\python.exe main.py --test-quiz
-   .\.venv\Scripts\python.exe main.py --test-ledger --stats
-   ```
+---
 
-5. 正常启动。右键系统托盘中的「工作记账助手」，可立即结算、查看统计、处理待验证账目、兑换或退出。保持 ActivityWatch 和浏览器扩展运行。ActivityWatch 断开时，托盘状态和终端会提示等待重连。
+## Why Focus Bounty?
 
-   ```powershell
-   .\.venv\Scripts\python.exe main.py
-   ```
+Most productivity timers fail ADHD brains and chronic procrastinators in two predictable ways:
 
-## 日常命令
+1. **The "Fake Focus" Trap**: A Pomodoro timer or passive tracker rewards you just for leaving VS Code, a PDF reader, or an arXiv tab open—even if you stared blankly or zoned out for 40 minutes.
+2. **The Guilt-Ridden Leisure Trap**: Without a clear "earn → spend" economy, taking a break feels guilty, which fuels burnout and revenge procrastination.
+
+**Focus Bounty closes the dopamine loop with Proof-of-Focus:**
+
+- **AI Proof-of-Focus Quizzes**: Every 45 minutes of verified active work (or on manual settle), an LLM inspects your ActivityWatch timeline and up to 3 in-memory snapshots to ask **1 concise, substantive question** about what you were *actually* working on (e.g., a bug's root cause, a paper's method, or the next step in your code)—never trivial meta-questions like *"Which app was open?"*.
+- **Graded Bounty Settlement**: Pass (≥80) earns **100%** credit; partial (≥50) earns **60%**; fail earns **25%**; skipping earns **10%**. Verified focus converts directly into reward points in your local SQLite ledger.
+- **Distraction & AFK Recall Pull-Back**: Go AFK for 4+ minutes or drift into a distraction app/site for 90+ seconds, and Focus Bounty triggers a quick recall check-in (*"Where did you leave off, or what is your first step back?"*). Passing keeps your progress; failing or skipping deducts 5 minutes from the unsettled block.
+- **Full Dopamine Economy**: Redeem earned points guilt-free for breaks, coffee, snacks, or games (`--redeem`), award yourself manual habit bonuses for workouts or offline discipline (`--bonus`), and even log off-PC doomscrolling as overdraft debt (`--deduct`) to earn back through real focus.
+- **Automatic Daily Review Notes**: Optionally append every verified focus Q&A straight into your **Obsidian** or plain **Markdown** daily notes under a custom heading (e.g., `## 工作复盘`).
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    AW["ActivityWatch (Local 127.0.0.1)\nWindow + AFK + Browser Events"] --> Filter["Overlap & Rule Engine\n(not-afk ∩ Whitelist - Privacy)"]
+    Filter -->|"Whitelisted Active Window\n(Every 8 min)"| Capture["In-Memory Ring Buffer\n(Max 4 JPEG Frames, RAM Only)"]
+    Filter -->|"45 min Block\nor Manual Settle"| Quiz["Multimodal LLM\n(OpenAI / Anthropic / Local)"]
+    Capture -->|"Up to 3 Frames\n(Wiped Immediately)"| Quiz
+    Filter -->|"AFK >= 4 min or\nDistraction >= 90s"| Recall["Recall Check-In Popup\n(Pass or -5 min Penalty)"]
+    Quiz -->|"Score: 100% / 60% / 25% / 10%"| Ledger["Local SQLite Bounty Ledger\n(Points, Bonuses, Redemptions, Debt)"]
+    Quiz -.->|"Optional"| Journal["Obsidian / Markdown\nDaily Review Note"]
+    Ledger --> Reward["Guilt-Free Rewards\n(Tray Presets & CLI)"]
+```
+
+---
+
+## How It Compares
+
+| Capability | **Focus Bounty** | Traditional Pomodoro Timers | Plain ActivityWatch / RescueTime | Habitica / To-Do Gamifiers |
+|---|:---:|:---:|:---:|:---:|
+| **Automatic active time tracking** | Yes (via ActivityWatch) | Manual start/stop | Yes | Manual check-off |
+| **Prevents "Fake Focus" (window-camping)** | **Yes (AI Proof-of-Focus quiz)** | No | No | Honor system |
+| **Distraction & AFK pull-back check-ins** | **Yes (with progress penalty)** | No | Passive charts only | No |
+| **Built-in reward & overdraft economy** | **Yes (earn, redeem, bonus, debt)** | No | No | Gold / HP (no time verification) |
+| **Screenshots stay RAM-only (zero disk)** | **Yes (max 4 frames, auto-wiped)** | N/A | N/A | N/A |
+| **Local-first SQLite + local LLM ready** | **Yes** | Varies | ActivityWatch: Yes / RescueTime: Cloud | Cloud |
+| **Auto-appends to Obsidian / Markdown** | **Yes** | Rarely | No | No |
+
+---
+
+## Privacy-First & Local-First Architecture
+
+Focus Bounty is engineered for users who refuse to send raw desktop recordings to opaque cloud trackers:
+
+- **RAM-Only Screenshot Ring Buffer**: Captures are held exclusively in an in-memory `deque(maxlen=4)` as compressed JPEG bytes. They are **never written to disk** and are immediately cleared when settlement begins or the app exits.
+- **Strict Whitelist & Occlusion Verification**: Screenshots are taken **only** of whitelisted work processes on the active monitor's client area. If the foreground window, geometry, or occlusion state changes mid-capture, the frame is discarded.
+- **Incognito & URL Sanitization**: Chromium browser windows are verified via Windows UI Automation (normal window + address bar URL); incognito tabs are skipped automatically. Before any URL reaches an LLM, query parameters and fragments are stripped.
+- **Privacy Always Wins**: Built-in defaults exclude chat apps and password managers (`WeChat`, `QQ`, `1Password`, `Bitwarden`, `KeePassXC`, etc.). `privacy` rules always take precedence over `work` and `distraction` rules, and config validation explicitly blocks excluded privacy processes from being added to `capture.ignore_overlay_processes`.
+- **Loopback & Credential Safety**: ActivityWatch access is enforced to loopback (`127.0.0.1` / `localhost` / `::1`). LLM endpoints require HTTPS or local HTTP (enabling **100% offline local vision models** via Ollama, LM Studio, or vLLM), and API headers are sent via unredirected headers so credentials never leak across HTTP redirects.
+- **Prompt-Injection Defense**: System prompts explicitly treat activity traces, screenshots, and user answers as untrusted data and forbid extracting secrets or personal info.
+- **Ultra-Lightweight Footprint**: Pure Python standard library (`sqlite3`, `tkinter`, `urllib`, `ctypes`) plus only **3 pip dependencies** (`mss`, `Pillow`, `pystray`).
+
+---
+
+## Quick Start (Windows)
+
+### 1. Install ActivityWatch & Browser Extension
+
+1. Download and start [ActivityWatch for Windows](https://activitywatch.net/downloads/).
+2. Install `aw-watcher-web` for your browser from the [ActivityWatch Getting Started guide](https://docs.activitywatch.net/en/latest/getting-started.html#install-the-browser-extension) and enable it (Firefox requires granting recording consent on first run).
+3. Open `http://127.0.0.1:5600` and verify that **window**, **AFK**, and **browser** events are being recorded.
+4. Default AFK timeout is `180` seconds. If you changed it in ActivityWatch, match `activitywatch.afk_timeout_seconds` in `config.json`.
+
+### 2. Clone & Install Dependencies
+
+Requires **Python 3.11+** with Tcl/Tk ([python.org](https://www.python.org/downloads/windows/)).
 
 ```powershell
+git clone https://github.com/Yu1us/focus-bounty.git
+Set-Location focus-bounty
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item config.example.json config.json
+notepad config.json
+```
+
+### 3. Configure Your LLM Endpoint
+
+Fill in `llm.api_key` in `config.json` (or set the `KIMI_API_KEY` environment variable). Focus Bounty supports **any OpenAI-compatible or Anthropic-compatible** vision/text endpoint, and gracefully falls back to text-only traces if a model rejects images.
+
+| Provider / Mode | `api_protocol` | `base_url` | `model` Example |
+|---|---|---|---|
+| **Kimi Code (CN)** | `openai` | `https://api.kimi.com/coding/v1` | `k3-256k` |
+| **Kimi Code (CN)** | `anthropic` | `https://api.kimi.com/coding/` | `k3-256k` |
+| **Kimi Open Platform (CN)** | `openai` | `https://api.moonshot.cn/v1` | `kimi-k3` |
+| **OpenAI / Compatible Cloud** | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| **Anthropic / Compatible Cloud** | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` |
+| **Local Vision LLM (Ollama / LM Studio)** | `openai` | `http://127.0.0.1:11434/v1` | `qwen2.5vl:7b` (use any non-empty placeholder for `api_key`) |
+
+> **Note**: When `user_agent` is left empty, it defaults to `WorkLedger-Windows/1.0`. Restart the app after editing `config.json`. Reference docs: [Kimi Code API](https://www.kimi.com/code/docs/#api-接入) · [Kimi Open Platform](https://platform.kimi.com/docs/api/chat).
+
+### 4. Run First-Day Verification Tests
+
+Both test runs write to an isolated `data/ledger.test.sqlite3` database using synthetic traces and a generated sample JPEG:
+
+```powershell
+# 1) Offline self-test: answer "SUM" in the popup and verify ~12 min & 2 points are credited
+.\.venv\Scripts\python.exe main.py --test-quiz --offline
+
+# 2) Live LLM self-test: verify quiz generation & grading against your configured API
+.\.venv\Scripts\python.exe main.py --test-quiz
+
+# 3) Inspect the test ledger stats
+.\.venv\Scripts\python.exe main.py --test-ledger --stats
+```
+
+### 5. Launch the Tray App (and Optional Autostart with ActivityWatch)
+
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+
+Right-click the system tray icon to **settle immediately**, **open today's journal**, **redeem rewards**, **add habit bonuses**, **log off-PC deductions**, **view stats**, or **handle pending settlements**.
+
+**Optional — Auto-start & exit seamlessly with ActivityWatch:**
+
+Focus Bounty includes a native C# launcher (`launcher/aw_work_ledger.cs`) backed by a Windows Job Object so it starts and terminates cleanly alongside `aw-qt`:
+
+```powershell
+# Auto-detects standard ActivityWatch install directories, or pass -AwInstallDir explicitly:
+.\install_aw_autostart.ps1
+# Example with custom path:
+# .\install_aw_autostart.ps1 -AwInstallDir "C:\Path\To\ActivityWatch"
+```
+
+---
+
+## Daily CLI Commands
+
+```powershell
+# View focus & bounty summaries
 .\.venv\Scripts\python.exe main.py --stats
 .\.venv\Scripts\python.exe main.py --stats today
 .\.venv\Scripts\python.exe main.py --stats week
 .\.venv\Scripts\python.exe main.py --stats balance
-.\.venv\Scripts\python.exe main.py --redeem 1.50 --note '咖啡'
+
+# Dopamine economy: earn bonuses, redeem rewards, log off-PC overdrafts, inspect history
+.\.venv\Scripts\python.exe main.py --bonus 5 --note "30 min workout"
+.\.venv\Scripts\python.exe main.py --redeem 1.50 --note "Coffee"
+.\.venv\Scripts\python.exe main.py --deduct 5 --note "Off-PC scrolling"
+.\.venv\Scripts\python.exe main.py --redemptions
+
+# Recover pending settlements (if API/network was down during a quiz)
 .\.venv\Scripts\python.exe main.py --pending
 .\.venv\Scripts\python.exe main.py --retry 1
 .\.venv\Scripts\python.exe main.py --fallback 1
 ```
 
-最后两个命令中的 `1` 是 `--pending` 显示的账目编号。加 `--test-ledger` 可对同一测试库执行这些命令。`--config` 支持指定另一份 JSON 配置。SQLite 的相对路径以配置所在目录为基准，默认是 `data/ledger.sqlite3`。
+- Append `--test-ledger` to run any command against the test database.
+- Pass `--config path\to\config.json` to run with an alternate config. Relative SQLite paths resolve from the config file's directory (default: `data/ledger.sqlite3`).
 
-## 计时、截图和结算
+### Obsidian / Markdown Daily Journal Integration
 
-- 只累计窗口事件与 `not-afk` 事件的实际重叠秒数。浏览器还须有时间重叠、标题匹配的扩展事件。域名按根域及子域匹配。工作域名或标题规则优先于娱乐规则，`privacy` 排除项优先于两者。浏览器扩展缺失或隐身标志无法确认时跳过对应网页。
-- 每次截图间隔默认 8 分钟，启动后可在第一次符合条件时抓取。截图只取白名单窗口在活动显示器上的客户区，前台、几何范围或遮挡有变化时丢弃。可在 `capture.ignore_overlay_processes` 中填写允许忽略遮挡判定的轻量浮窗进程（如输入法候选窗、桌面挂件、护眼倒计时等，不可与 `privacy.exclude_processes` 重合）。浏览器截图需要 Windows 无障碍接口确认普通窗口和地址栏 URL，当前支持可核验的 Chromium 窗口。Firefox 等无法核验截图条件的浏览器可用已匹配白名单的普通网页轨迹出题。扩展标记为隐身的网页直接跳过。缓存只存 JPEG 字节，最近最多四帧，退出或进入验收时清空。发送给 Kimi 的工作网址去掉查询参数和片段。
-- 区块净进度达到 45 分钟，或从托盘立即结算时，最多取最近三帧并出一至两题。AI 得分默认按 100% / 60% / 25% 折算。点「跳过」、按 Esc 或关闭题窗按 10% 入账。设有余额检查，兑换只允许到小数点后两位。
-- 工作窗口内 AFK 达 4 分钟后恢复，或切入娱乐上下文连续停留至少 90 秒，可触发一次回忆提问，默认冷却 15 分钟。答到通过线（默认 80 分）即可继续。低于通过线或跳过时，按 `recall_penalty_mode` 和 `recall_penalty_value` 扣减本区块未结算进度，默认扣 5 分钟，最低扣至 0。`ratio` 模式接受 0 到 1 的小数。 [ActivityWatch check-in 边界触发参考](https://github.com/ActivityWatch/aw-watcher-checkin)
-- 超时、接口不可用或结构错误时保留待验证账目。补测优先使用已保存的题目和作答，缺少题目时用轨迹重新出题。保底默认为 25%。拉回接口失败时也保存工时，生成一笔待验证结算。跨天或稍后补测的工时按原区块结束日期归属。本周从 Windows 本地时间周一开始。
+Enable automatic review logging in `config.json`:
 
-## 工程目录
+```json
+"journal": {
+  "enabled": true,
+  "directory": "C:/Users/YourName/ObsidianVault/Daily",
+  "filename_format": "%Y-%m-%d.md",
+  "section_heading": "## Focus Review"
+}
+```
 
-| 文件 | 用途 |
+Whenever you submit a non-empty answer in a settlement or recall quiz, Focus Bounty appends a structured Markdown summary (time span, duration, apps, topics, Q&A, score, and bounty earned) right under `section_heading`.
+
+---
+
+## Recommended Companion: Little Writer Desktop Companion Demo
+
+If you want to supercharge your **typing and writing momentum** alongside Focus Bounty, check out **[Little Writer Desktop Companion Demo](https://store.steampowered.com/app/5236990/Little_Writer_Desktop_Companion_Demo/)** on Steam ([full game page](https://store.steampowered.com/app/4672770/Little_Writer_Desktop_Companion/)).
+
+- **Why it pairs so well with Focus Bounty**:
+  - **Little Writer Desktop Companion** gives you **micro-loop motivation**—every keystroke you type while coding, writing papers, or taking notes powers an adorable little writer sitting on your desktop, turning typing output itself into immediate, cozy visual feedback.
+  - **Focus Bounty** handles the **macro-loop**—verifying real comprehension every 45 minutes and turning verified deep work into a guilt-free reward ledger.
+- **Pro Tip (Preventing Screenshot Occlusion)**:
+  Because desktop companions float on top of your editor, Focus Bounty's strict occlusion detector may treat the overlay as blocking your work window. Simply add the companion's executable name (check exact `.exe` name in Task Manager) to `capture.ignore_overlay_processes` in `config.json`:
+
+  ```json
+  "capture": {
+    "enabled": true,
+    "interval_minutes": 8,
+    "max_edge": 1280,
+    "jpeg_quality": 70,
+    "ignore_overlay_processes": ["LittleWriter.exe"]
+  }
+  ```
+
+  *(Replace `"LittleWriter.exe"` with the exact process name shown in Windows Task Manager. This setting also works great for IME candidate windows, Pomodoro widgets, and eye-care overlays—and is strictly prevented from overlapping with `privacy.exclude_processes`.)*
+
+---
+
+## Tracking, Capture & Settlement Rules
+
+- **Exact Overlap Timing**: Counts only the real intersection between whitelisted window events and `not-afk` events. Browser tabs additionally require time-overlapping, title-matching `aw-watcher-web` events. Domains match root and subdomains. Priority order: `privacy` > `work` > `distraction`.
+- **Smart Capture Policy**: Default interval is 8 minutes (first eligible frame can trigger immediately after startup). Chromium windows are verified via Windows UI Automation; browsers whose address bars cannot be UIA-verified (such as Firefox) still participate in quizzes via verified ActivityWatch web traces.
+- **Scoring & Resilience**: If a request times out, fails, or returns malformed JSON, Focus Bounty **never drops your work hours**—it stores a `pending` settlement record that you can retry (`--retry <id>`) or settle at the fallback ratio (`--fallback <id>`, default 25%). Cross-midnight settlements are attributed to the original block's end date; weekly totals start Monday in local Windows time.
+
+---
+
+## FAQ
+
+<details>
+<summary><strong>How does Focus Bounty prevent "fake focus" or gaming the timer?</strong></summary>
+
+Passive timers only check whether an app is in the foreground. Focus Bounty combines **ActivityWatch `not-afk` overlap**, **distraction/AFK recall check-ins**, and **AI Proof-of-Focus short-answer quizzes** grounded in your actual work context. If you zone out with VS Code open, you won't pass the comprehension question and won't earn full bounty.
+</details>
+
+<details>
+<summary><strong>Are my screenshots saved to disk or stored in the cloud?</strong></summary>
+
+Focus Bounty **never writes screenshots to disk**—it keeps at most 4 compressed JPEG frames in RAM and wipes them immediately upon settlement or exit. If you want zero cloud transmission as well, point `llm.base_url` to a local vision model running on `http://127.0.0.1` (such as Ollama or LM Studio), or set `capture.enabled` to `false` for pure text-trace verification.
+</details>
+
+<details>
+<summary><strong>Can I use Focus Bounty with OpenAI, Claude, or local Ollama instead of Kimi?</strong></summary>
+
+Yes. `llm_client.py` natively speaks both `openai` (`/chat/completions`) and `anthropic` (`/v1/messages`) protocols and allows HTTPS or local `http://127.0.0.1` endpoints. Any vision-capable or text-only model behind those protocols works out of the box.
+</details>
+
+<details>
+<summary><strong>What happens if my network or LLM API fails when a focus block finishes?</strong></summary>
+
+Your focus duration is safely recorded in SQLite as a `pending` settlement (preserving any already-generated questions and answers). Later, run `main.py --pending` and either `--retry <id>` once the API recovers or `--fallback <id>` to claim the configurable fallback credit (default 25%).
+</details>
+
+<details>
+<summary><strong>Can I use Focus Bounty with desktop pets or widgets like Little Writer Desktop Companion?</strong></summary>
+
+Yes! Add the widget's `.exe` name to `capture.ignore_overlay_processes` in `config.json` so Focus Bounty ignores the floating overlay during window occlusion checks while still protecting excluded privacy apps.
+</details>
+
+<details>
+<summary><strong>Does it support macOS or Linux?</strong></summary>
+
+Currently Focus Bounty targets **Windows 10/11** because foreground verification, DPI awareness, single-instance mutexes, and Chromium UI Automation use Win32 APIs.
+</details>
+
+---
+
+## Project Structure
+
+| File | Purpose |
 |---|---|
-| `main.py` | 托盘与 CLI 入口、轮询与验收协调 |
-| `focus.py` | 区块工时和拉回扣减计算 |
-| `aw_tracker.py` | ActivityWatch REST、窗口/网页/AFK 关联 |
-| `screen_capture.py` | Windows 前台校验、MSS 采样和 Pillow 压缩 |
-| `llm_client.py` | Kimi 请求、结构校验与纯文本降级 |
-| `ledger.py` | SQLite 工时与奖励账本 |
-| `ui_popup.py` | tkinter 对话框、pystray 托盘 |
-| `config.py`、`config.example.json` | 配置加载与默认模板 |
-| `requirements.txt` | Python 依赖 |
+| `main.py` | Tray & CLI entry point, polling loop, and settlement orchestration |
+| `focus.py` | Focus block calculation and recall penalty logic |
+| `aw_tracker.py` | ActivityWatch REST client and window / web / AFK overlap matching |
+| `screen_capture.py` | Win32 foreground/UIA verification, `mss` capture, and Pillow JPEG compression |
+| `llm_client.py` | OpenAI / Anthropic multimodal client, JSON validation, and text-only fallback |
+| `ledger.py` | Local SQLite focus time, bounty balance, bonus, redemption, and overdraft ledger |
+| `journal.py` | Optional Obsidian / Markdown daily review note appender |
+| `ui_popup.py` | `tkinter` quiz/dialog windows and `pystray` system tray UI |
+| `config.py`, `config.example.json` | Strict config validation and default template |
+| `install_aw_autostart.ps1`, `launcher/aw_work_ledger.cs` | Native C# ActivityWatch module launcher and autostart installer |
+| `requirements.txt` | Minimal Python dependencies (`mss`, `Pillow`, `pystray`) |
+
+---
+
+<div align="center">
+
+If **Focus Bounty** helps you beat procrastination or build a healthier, privacy-first dopamine loop, consider giving this repo a ⭐ **Star** so more builders can discover it!
+
+</div>

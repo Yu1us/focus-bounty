@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$AwInstallDir = "D:\Program\ActivityWatch",
+    [string]$AwInstallDir = "",
     [string]$AwConfigPath = "$env:LOCALAPPDATA\activitywatch\activitywatch\aw-qt\aw-qt.toml"
 )
 
@@ -12,8 +12,19 @@ $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) {
     throw "未找到 .NET 编译器: $csc"
 }
-if (-not (Test-Path $AwInstallDir)) {
-    throw "未找到 ActivityWatch 安装目录: $AwInstallDir"
+
+if ([string]::IsNullOrWhiteSpace($AwInstallDir)) {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\ActivityWatch"),
+        (Join-Path $env:LOCALAPPDATA "activitywatch"),
+        (Join-Path ${env:ProgramFiles} "ActivityWatch"),
+        (Join-Path ${env:ProgramFiles(x86)} "ActivityWatch")
+    ) | Where-Object { $_ -and (Test-Path $_) }
+    $AwInstallDir = $candidates | Select-Object -First 1
+}
+
+if ([string]::IsNullOrWhiteSpace($AwInstallDir) -or -not (Test-Path $AwInstallDir)) {
+    throw "未找到 ActivityWatch 安装目录，请通过 -AwInstallDir 指定实际路径（例如: .\install_aw_autostart.ps1 -AwInstallDir 'C:\Path\To\ActivityWatch'）"
 }
 
 $moduleDir = Join-Path $AwInstallDir "aw-work-ledger"
