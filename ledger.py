@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS tracking (
     anchor REAL NOT NULL,
     deduction_seconds REAL NOT NULL DEFAULT 0,
     last_recall_at REAL NOT NULL DEFAULT 0,
-    last_signal TEXT NOT NULL DEFAULT ''
+    last_signal TEXT NOT NULL DEFAULT '',
+    paused_until REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS redemptions (
     id INTEGER PRIMARY KEY,
@@ -52,6 +53,7 @@ class Checkpoint:
     deduction: float
     last_recall_at: float
     last_signal: str
+    paused_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,10 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.reward_per_hour = reward_per_hour
         self.db.executescript(SCHEMA)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(tracking)").fetchall()}
+        if "paused_until" not in columns:
+            with self.db:
+                self.db.execute("ALTER TABLE tracking ADD COLUMN paused_until REAL NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.db.close()
@@ -91,7 +97,9 @@ class Ledger:
     def checkpoint(self) -> Checkpoint:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO tracking (id, anchor) VALUES (1, ?)", (time(),))
-            row = self.db.execute("SELECT anchor, deduction_seconds, last_recall_at, last_signal FROM tracking").fetchone()
+            row = self.db.execute(
+                "SELECT anchor, deduction_seconds, last_recall_at, last_signal, paused_until FROM tracking"
+            ).fetchone()
         return Checkpoint(*row)
 
     def remember_recall(self, fired_at: float, signal: str) -> None:
@@ -104,6 +112,29 @@ class Ledger:
                                      "WHERE id = 1 AND anchor = ?", (new_anchor, checkpoint.anchor))
             if update.rowcount != 1:
                 raise ValueError("追踪起点已被其他操作更新")
+
+    def set_pause(self, checkpoint: Checkpoint, paused_until: float, new_anchor: float) -> None:
+        with self.db:
+            update = self.db.execute(
+                "UPDATE tracking SET anchor = ?, deduction_seconds = 0, paused_until = ? "
+                "WHERE id = 1 AND anchor = ?",
+                (new_anchor, paused_until, checkpoint.anchor),
+            )
+            if update.rowcount != 1:
+                raise ValueError("追踪起点已被其他操作更新")
+
+    def clear_pause(self, checkpoint: Checkpoint, new_anchor: float) -> None:
+        with self.db:
+            update = self.db.execute(
+                "UPDATE tracking SET anchor = ?, deduction_seconds = 0, paused_until = 0 "
+                "WHERE id = 1 AND anchor = ?",
+                (new_anchor, checkpoint.anchor),
+            )
+            if update.rowcount != 1:
+                raise ValueError("追踪起点已被其他操作更新")
+
+    def pending_count(self) -> int:
+        return int(self.db.execute("SELECT COUNT(*) FROM work WHERE status = 'pending'").fetchone()[0])
 
     def save_pending(self, block: Block, trigger: str, checkpoint: Checkpoint | None = None,
                      questions: list[Question] | None = None, answers: list[str] | None = None,
@@ -161,7 +192,29 @@ class Ledger:
         with self.db:
             self.db.execute("UPDATE work SET comment = ? WHERE id = ? AND status = 'pending'", (message, record_id))
 
-    def settle(self, record_id: int, status: str, ratio: float, grade: Grade | None = None) -> tuple[float, int]:
+    def save_fallback(self, block: Block, trigger: str, ratio: float, checkpoint: Checkpoint,
+                      *, next_anchor: float | None = None, comment: str = "") -> tuple[int, float, int]:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            target_anchor = block.end if next_anchor is None else next_anchor
+            update = self.db.execute("UPDATE tracking SET anchor = ?, deduction_seconds = 0 "
+                                     "WHERE id = 1 AND anchor = ?", (target_anchor, checkpoint.anchor))
+            if update.rowcount != 1:
+                raise ValueError("该工作区块已结算")
+            credited = max(0.0, block.raw_seconds - checkpoint.deduction) * ratio
+            cents = int((Decimal(str(credited)) * self.reward_per_hour / 36).quantize(Decimal(1), ROUND_HALF_UP))
+            result = self.db.execute(
+                """INSERT INTO work (kind, trigger_type, status, started_at, ended_at, raw_seconds,
+                   deduction_seconds, main_app, trace, questions, answers, ratio, credited_seconds,
+                   reward_cents, comment)
+                   VALUES ('settlement', ?, 'fallback', ?, ?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?)""",
+                (trigger, block.start, block.end, block.raw_seconds, checkpoint.deduction,
+                 block.main_app, serialize(block.trace), ratio, credited, cents, comment),
+            )
+        return result.lastrowid, credited, cents
+
+    def settle(self, record_id: int, status: str, ratio: float, grade: Grade | None = None,
+               *, comment: str | None = None) -> tuple[float, int]:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute("SELECT raw_seconds, deduction_seconds FROM work WHERE id = ? AND status = 'pending'",
@@ -170,11 +223,20 @@ class Ledger:
                 raise ValueError(f"找不到待验证账目 #{record_id}")
             credited = max(0, row["raw_seconds"] - row["deduction_seconds"]) * ratio
             cents = int((Decimal(str(credited)) * self.reward_per_hour / 36).quantize(Decimal(1), ROUND_HALF_UP))
+            final_comment = comment if comment is not None else (grade.comment if grade else "")
             self.db.execute("UPDATE work SET status = ?, score = ?, ratio = ?, credited_seconds = ?, "
                             "reward_cents = ?, comment = ? WHERE id = ?",
                             (status, grade.score if grade else None, ratio, credited, cents,
-                             grade.comment if grade else "", record_id))
+                             final_comment, record_id))
         return credited, cents
+
+    def settle_orphaned_pending(self, ratio: float, comment: str = "异常中断自动保底入账") -> list[tuple[int, float, int]]:
+        settled = []
+        rows = self.db.execute("SELECT id FROM work WHERE status = 'pending' ORDER BY id").fetchall()
+        for row in rows:
+            credited, cents = self.settle(row["id"], "fallback", ratio, comment=comment)
+            settled.append((row["id"], credited, cents))
+        return settled
 
     def record_recall(self, block: Block, checkpoint: Checkpoint, trigger: str, deduction: float,
                       questions: list[Question], answers: list[str], grade: Grade | None) -> None:
@@ -278,6 +340,7 @@ class Ledger:
             suffix = "（待专注补回）" if balance < 0 else ""
             lines.append(f"可用余额  {amount_text(balance)} {unit}{suffix}")
         if period == "all":
-            count = self.db.execute("SELECT COUNT(*) FROM work WHERE status = 'pending'").fetchone()[0]
-            lines.append(f"待验证  {count} 笔")
+            count = self.pending_count()
+            if count > 0:
+                lines.append(f"待验证  {count} 笔")
         return "\n".join(lines)

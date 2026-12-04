@@ -32,10 +32,14 @@ class Desktop:
         def build_item(entry):
             if entry is None:
                 return pystray.Menu.SEPARATOR
-            label, action = entry
+            visible = True
+            if len(entry) == 3:
+                label, action, visible = entry
+            else:
+                label, action = entry
             if isinstance(action, list):
-                return pystray.MenuItem(label, pystray.Menu(*(build_item(child) for child in action)))
-            return pystray.MenuItem(label, wrap(action))
+                return pystray.MenuItem(label, pystray.Menu(*(build_item(child) for child in action)), visible=visible)
+            return pystray.MenuItem(label, wrap(action), visible=visible)
 
         image = Image.new("RGBA", (64, 64))
         painter = ImageDraw.Draw(image)
@@ -48,6 +52,10 @@ class Desktop:
     def status(self, text: str) -> None:
         if self.icon:
             self.icon.title = f"工作记账 · {text}"[:63]
+
+    def refresh_menu(self) -> None:
+        if self.icon:
+            self.icon.update_menu()
 
     def notify(self, title: str, message: str) -> None:
         log.info("%s | %s", title, message.replace("\n", "  "))

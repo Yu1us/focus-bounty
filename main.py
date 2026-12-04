@@ -3,11 +3,11 @@ from collections import deque
 from collections.abc import Callable
 from ctypes import WinDLL, get_last_error, wintypes
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import blake2s
 import logging
 from logging.handlers import RotatingFileHandler
-import os
 from pathlib import Path
 from queue import Queue
 import re
@@ -20,9 +20,9 @@ import tkinter as tk
 from typing import TypeVar
 
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
-from config import BonusPreset, DEFAULT_CONFIG, RewardPreset, Settings, load_config
+from config import DEFAULT_CONFIG, Settings, load_config
 from focus import Block, build_block, logical_day, logical_day_start, recall_penalty, split_by_day
-from journal import append_entry as append_journal_entry, daily_note_path
+from journal import append_entry as append_journal_entry
 from ledger import Ledger, amount_text
 from llm_client import Grade, LLMClient, LLMError, Question
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
@@ -71,6 +71,7 @@ class App:
         self.quit = False
         self.polling = False
         self.manual = False
+        self.pending_wrap_up = False
         self.next_poll = 0.0
         self.next_capture = 0.0
         self.frames: deque[tuple[float, bytes]] = deque(maxlen=4)
@@ -96,37 +97,32 @@ class App:
     def run(self) -> int:
         if self.monitoring:
             unit = self.settings.reward_unit
-            quick_presets = [
-                (f"{preset.name}（{preset.cost:g} {unit}）", lambda p=preset: self._quick_redeem(p))
-                for preset in self.settings.reward_presets
-            ]
-            quick_bonuses = [
-                (f"{preset.name}（+{preset.amount:g} {unit}）", lambda p=preset: self._quick_bonus(p))
-                for preset in self.settings.bonus_presets
+            for rid, credited, cents in self.ledger.settle_orphaned_pending(self.settings.scoring.fallback_ratio):
+                log.info("异常中断区块已自动保底入账 | #%d 入账 %.2f 分钟，奖励 %s %s",
+                         rid, credited / 60, amount_text(cents), unit)
+            ledger_submenu = [
+                ("兑换奖励...", self._redeem),
+                ("日常奖励加分...", self._bonus),
+                ("PC 外超刷补扣...", self._deduct),
+                None,
+                ("账本变动记录", lambda: self.ui.info("账本变动记录", self.ledger.redemptions_text(unit))),
             ]
             menu_items = [
-                ("立即结算", self._manual_settlement),
-                *([("打开今日日记", self._open_journal)] if self.settings.journal.enabled else []),
+                (self._wrap_up_menu_text, self._toggle_wrap_up),
                 None,
-                ("日常奖励加分...", self._bonus),
-                *([("快捷加分", quick_bonuses)] if quick_bonuses else []),
-                ("兑换奖励...", self._redeem),
-                *([("快捷兑换", quick_presets)] if quick_presets else []),
-                ("PC 外超刷补扣...", self._deduct),
-                ("账本变动记录", lambda: self.ui.info("账本变动记录", self.ledger.redemptions_text(unit))),
-                None,
-                ("今日统计", lambda: self.ui.info("今日统计", self.ledger.stats("today", unit))),
-                ("本周汇总", lambda: self.ui.info("本周汇总", self.ledger.stats("week", unit))),
-                ("当前可用奖励余额", lambda: self.ui.info("奖励余额", self.ledger.stats("balance", unit))),
-                None,
-                ("待验证账目", lambda: self.ui.info("待验证账目", self.ledger.pending_text())),
-                ("补测账目", self._ask_retry),
-                ("保底入账", self._ask_fallback),
+                ("积分账本", ledger_submenu),
+                ("查看统计", lambda: self.ui.info("工作与奖励统计", self.ledger.stats("all", unit))),
                 None,
                 ("退出", self.stop),
             ]
             self.ui.start_tray(menu_items, self.actions.put)
-            log.info("托盘已启动，正在连接 ActivityWatch")
+            if self._is_paused():
+                self.capture_paused.set()
+                self.ui.status(self._pause_status_text())
+                self.ui.refresh_menu()
+                log.info("托盘已启动（当前处于今日收工状态，%s 自动恢复）", self._resume_label())
+            else:
+                log.info("托盘已启动，正在连接 ActivityWatch")
         previous = signal.signal(signal.SIGINT, lambda signum, frame: self.actions.put(self.stop))
         self.timer = self.ui.root.after(0, self._tick)
         try:
@@ -155,11 +151,25 @@ class App:
                 self.ui.notify("账本操作未完成", str(exc))
                 if self.manual:
                     self.manual = False
+                    self.pending_wrap_up = False
+                    self.ui.refresh_menu()
                     self.ui.close_quiz_window()
                 if self.quiz:
                     self._finish_quiz(error=True)
         if self.quit:
             return
+        if self.monitoring and self.checkpoint and self.checkpoint.paused_until > 0:
+            now = time()
+            if now >= self.checkpoint.paused_until:
+                self._resume_tracking(automatic=True)
+            else:
+                if not self.capture_paused.is_set():
+                    self.capture_paused.set()
+                    self.frames.clear()
+                if not self.quiz:
+                    self.ui.status(self._pause_status_text())
+                self.timer = self.ui.root.after(125, self._tick)
+                return
         if self.monitoring and not self.polling and monotonic() >= self.next_poll:
             self._poll()
         self.timer = self.ui.root.after(125, self._tick)
@@ -179,6 +189,8 @@ class App:
         def complete(result):
             self.polling = False
             snapshot, frame, attempted = result
+            if self._is_paused():
+                return
             if checkpoint.anchor != self.checkpoint.anchor:
                 self.next_poll = 0
                 return
@@ -218,14 +230,16 @@ class App:
                 continue
             net_seconds = max(0.0, block.raw_seconds - self.checkpoint.deduction)
             if net_seconds >= min_seconds:
-                comment = f"跨日自动暂存（{day.isoformat()}），可补测或保底入账"
-                record_id = self.ledger.save_pending(
-                    block, "day_rollover", self.checkpoint, next_anchor=boundary, comment=comment
+                ratio = self.settings.scoring.fallback_ratio
+                comment = f"跨日自动保底入账（{day.isoformat()}）"
+                record_id, credited, cents = self.ledger.save_fallback(
+                    block, "day_rollover", ratio, self.checkpoint, next_anchor=boundary, comment=comment
                 )
                 self.checkpoint = replace(self.checkpoint, anchor=boundary, deduction=0)
                 notice = (
-                    "跨日未结算已暂存",
-                    f"#{record_id} {day.isoformat()} 残余 {net_seconds / 60:.1f} 分钟已存为待验证，可补测或保底入账。",
+                    "跨日自动保底入账",
+                    f"#{record_id} {day.isoformat()} 残余 {net_seconds / 60:.1f} 分钟已按 {ratio:.0%} 自动入账 "
+                    f"{credited / 60:.1f} 分钟，奖励 {amount_text(cents)} {self.settings.reward_unit}。",
                 )
                 if snapshot.active:
                     self.ui.notify(*notice)
@@ -262,7 +276,10 @@ class App:
             self.manual = False
             if not block:
                 self.ui.close_quiz_window()
-                self.ui.notify("立即结算", "当前区块还没有可结算工时。")
+                if self.pending_wrap_up:
+                    self._enter_wrap_up(reason="当前区块无未结算工时，")
+                else:
+                    self.ui.notify("立即结算", "当前区块还没有可结算工时。")
                 return
             self._start_block(block, "manual")
             return
@@ -287,48 +304,123 @@ class App:
     def _frames_for(self, start: float, end: float, count: int) -> tuple[bytes, ...]:
         return tuple(frame for captured_at, frame in self.frames if start <= captured_at <= end)[-count:]
 
+    def _is_paused(self, now: float | None = None) -> bool:
+        return bool(self.checkpoint and self.checkpoint.paused_until > (time() if now is None else now))
+
+    def _resume_label(self) -> str:
+        return f"{self.settings.triggers.day_start_hour:02d}:00"
+
+    def _pause_status_text(self) -> str:
+        return f"今日已收工（{self._resume_label()} 自动恢复）"
+
+    def _wrap_up_menu_text(self, _item=None) -> str:
+        if self._is_paused():
+            return "恢复计时（已收工）"
+        if self.pending_wrap_up:
+            return "今日收工（结算后生效）"
+        return "今日收工"
+
+    def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
+        self.pending_wrap_up = False
+        now = time()
+        day = logical_day(now, self.settings.triggers.day_start_hour)
+        resume_at = logical_day_start(day + timedelta(days=1), self.settings.triggers.day_start_hour)
+        new_anchor = max(self.checkpoint.anchor, now)
+        self.ledger.set_pause(self.checkpoint, resume_at, new_anchor)
+        self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=resume_at)
+        self.latest = None
+        self.capture_paused.set()
+        self.frames.clear()
+        self.ui.status(self._pause_status_text())
+        self.ui.refresh_menu()
+        resume_text = datetime.fromtimestamp(resume_at).strftime("%m-%d %H:%M")
+        summary = f"已进入今日收工，将在 {resume_text} 自动恢复计时（期间可随时在托盘手动恢复）。"
+        if notify:
+            self.ui.notify("今日收工", f"{reason}{summary}")
+        else:
+            log.info("今日收工 | %s%s", reason, summary)
+        return summary
+
+    def _resume_tracking(self, *, automatic: bool = False) -> None:
+        now = time()
+        new_anchor = (
+            max(self.checkpoint.anchor, self.checkpoint.paused_until)
+            if automatic
+            else max(self.checkpoint.anchor, now)
+        )
+        self.ledger.clear_pause(self.checkpoint, new_anchor)
+        self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=0.0)
+        self.latest = None
+        self.frames.clear()
+        if not self.quiz:
+            self.capture_paused.clear()
+        self.next_poll = 0.0
+        self.next_capture = 0.0
+        self.ui.refresh_menu()
+        if automatic:
+            log.info("已到达 %s，自动恢复工作计时", self._resume_label())
+        else:
+            self.ui.status("区块 0.0 分钟")
+            self.ui.notify("恢复计时", "已提前结束收工状态，从现在起重新开始记录专注工时。")
+
+    def _toggle_wrap_up(self) -> None:
+        if self._is_paused():
+            self._resume_tracking(automatic=False)
+            return
+        if self.quiz or self.manual:
+            if self.pending_wrap_up:
+                if not self.ui.focus_quiz_window():
+                    self.ui.notify("今日收工", "正在等待当前结算完成后进入今日收工。")
+                return
+            if self.quiz and (self.quiz.recall is not None or self.quiz.title.startswith("补测")):
+                self.ui.focus_quiz_window()
+                self.ui.notify("今日收工", "请先完成当前弹窗验收，再点击今日收工。")
+                return
+            self.pending_wrap_up = True
+            self.ui.refresh_menu()
+            self.ui.focus_quiz_window()
+            self.ui.notify("今日收工", "当前结算完成后将自动进入今日收工。")
+            return
+        self.pending_wrap_up = True
+        self.ui.refresh_menu()
+        self._manual_settlement(wrap_up=True)
+
     def _cancel_manual(self) -> None:
         self.manual = False
+        if self.pending_wrap_up:
+            self.pending_wrap_up = False
+            self.ui.refresh_menu()
 
-    def _manual_settlement(self) -> None:
+    def _manual_settlement(self, *, wrap_up: bool = False) -> None:
+        if self._is_paused() and not wrap_up:
+            self.ui.notify("今日已收工", f"当前处于今日收工状态（{self._resume_label()} 自动恢复），如需重新计时请先点击「恢复计时」。")
+            return
+        title = "今日收工" if wrap_up else "立即结算"
         if self.quiz or self.manual:
             if not self.ui.focus_quiz_window():
                 if self.quiz:
                     self.ui.show_busy(self.quiz.title, "正在处理当前验收，请稍候…")
                 else:
-                    self.ui.notify("立即结算", "正在处理当前结算请求。")
+                    self.ui.notify(title, "正在处理当前结算请求。")
             return
         self.manual = True
         self.next_poll = 0
         if self.aw_problem:
             self.ui.show_busy(
-                "立即结算",
+                title,
                 "正在等待 ActivityWatch 重连，恢复后将自动开始本次结算…",
                 allow_cancel=True,
                 on_cancel=self._cancel_manual,
             )
             return
         self.ui.show_busy(
-            "立即结算",
-            "正在读取 ActivityWatch 工作记录…",
+            title,
+            "正在读取工作记录并结算当前区块…" if wrap_up else "正在读取 ActivityWatch 工作记录…",
             allow_cancel=True,
             on_cancel=self._cancel_manual,
         )
         if self.monitoring and not self.polling:
             self._poll()
-
-    def _open_journal(self) -> None:
-        note_path = daily_note_path(self.settings.journal)
-        if note_path is None:
-            self.ui.notify("每日复盘日记", "尚未启用日记写入功能。")
-            return
-        try:
-            note_path.parent.mkdir(parents=True, exist_ok=True)
-            if not note_path.exists():
-                note_path.write_text(f"{self.settings.journal.section_heading}\n", encoding="utf-8", newline="\n")
-            os.startfile(str(note_path))
-        except OSError as exc:
-            self.ui.notify("打开今日日记失败", str(exc))
 
     def _start_block(self, block: Block, trigger: str) -> None:
         frames = self._frames_for(block.start, block.end, 3)
@@ -457,6 +549,9 @@ class App:
             )
             if note_path is not None and result_message:
                 result_message += f"\n已记入日记：{note_path.name}"
+        if self.monitoring and self.pending_wrap_up and quiz.record_id is not None and not quiz.title.startswith("补测"):
+            wrap_summary = self._enter_wrap_up(notify=False)
+            result_message = f"{result_message}\n{wrap_summary}" if result_message else wrap_summary
         if result_title:
             self.ui.notify(result_title, result_message.replace("\n", " "))
         self._finish_quiz(keep_window=show_card)
@@ -467,19 +562,30 @@ class App:
         quiz = self.quiz
         message = str(error) if isinstance(error, LLMError) else "Kimi 请求未完成"
         if quiz.recall:
-            block = (build_block(self.latest.work) if self.latest else None) or quiz.recall.block
-            quiz.record_id = self.ledger.save_pending(block, f"{quiz.recall.trigger}_deferred", self.checkpoint,
-                                                      quiz.questions, quiz.answers)
-            self.checkpoint = replace(self.checkpoint, anchor=block.end, deduction=0)
-            self.latest = None
-        self.ledger.save_error(quiz.record_id, message)
-        self.ui.notify("区块已保存为待验证", f"#{quiz.record_id} {message}。可稍后补测或保底入账。")
+            log.warning("拉回提问请求失败，已跳过本次拉回且不扣分 | %s", message)
+            self._finish_quiz(error=True)
+            return
+        ratio = self.settings.scoring.fallback_ratio
+        credited, cents = self.ledger.settle(
+            quiz.record_id, "fallback", ratio, comment=f"{message}（自动保底入账）"
+        )
+        notice = (
+            f"#{quiz.record_id} {message}，已按 {ratio:.0%} 自动保底入账 "
+            f"{credited / 60:.2f} 分钟，奖励 {amount_text(cents)} {self.settings.reward_unit}。"
+        )
+        if self.monitoring and self.pending_wrap_up and not (quiz and quiz.title.startswith("补测")):
+            wrap_summary = self._enter_wrap_up(notify=False)
+            notice = f"{notice} {wrap_summary}"
+        self.ui.notify("验收异常，已自动保底入账", notice)
         self._finish_quiz(error=True)
 
     def _finish_quiz(self, *, error: bool = False, keep_window: bool = False) -> None:
         self.quiz = None
         self.next_capture = 0.0
-        self.capture_paused.clear()
+        if self._is_paused():
+            self.capture_paused.set()
+        else:
+            self.capture_paused.clear()
         if not keep_window:
             self.ui.close_quiz_window()
         if not self.monitoring:
@@ -504,26 +610,6 @@ class App:
             )
         )
 
-    def _ask_retry(self) -> None:
-        if self.quiz:
-            raise ValueError("先完成当前验收")
-        value = self.ui.ask("补测账目", f"请输入账目编号。\n{self.ledger.pending_text()}")
-        if value is not None:
-            self.retry(int(value.strip().removeprefix("#")))
-
-    def _ask_fallback(self) -> None:
-        if self.quiz:
-            raise ValueError("先完成当前验收")
-        value = self.ui.ask("保底入账", f"按 {self.settings.scoring.fallback_ratio:.0%} 折算。请输入账目编号。\n"
-                            f"{self.ledger.pending_text()}")
-        if value is not None:
-            self.ui.notify("保底入账", fallback(self.ledger, self.settings, int(value.strip().removeprefix("#"))))
-
-    def _quick_bonus(self, preset: BonusPreset) -> None:
-        balance = self.ledger.add_bonus(f"{preset.amount:f}", preset.name)
-        unit = self.settings.reward_unit
-        self.ui.notify("加分已入账", f"{preset.name}（+{preset.amount:g} {unit}），当前可用 {amount_text(balance)} {unit}")
-
     def _bonus(self) -> None:
         unit = self.settings.reward_unit
         presets = [(preset.name, preset.amount) for preset in self.settings.bonus_presets]
@@ -534,11 +620,6 @@ class App:
             balance = self.ledger.add_bonus(amount, note or "日常奖励加分")
             label = f"{note}（+{amount} {unit}），" if note else f"+{amount} {unit}，"
             self.ui.notify("加分已入账", f"{label}当前可用 {amount_text(balance)} {unit}")
-
-    def _quick_redeem(self, preset: RewardPreset) -> None:
-        balance = self.ledger.redeem(f"{preset.cost:f}", preset.name)
-        unit = self.settings.reward_unit
-        self.ui.notify("兑换已记录", f"{preset.name}（-{preset.cost:g} {unit}），当前可用 {amount_text(balance)} {unit}")
 
     def _redeem(self) -> None:
         unit = self.settings.reward_unit
