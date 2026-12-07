@@ -31,6 +31,7 @@ class Rules:
     excluded_apps: frozenset[str]
     excluded_domains: frozenset[str]
     browsers: dict[str, str]
+    leisure_apps: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,9 @@ class Triggers:
     max_away_recall_seconds: float = 3600.0
     day_start_hour: int = 4
     day_rollover_min_seconds: float = 300.0
+    warmup_seconds: float = 180.0
+    followup_seconds: float = 150.0
+    followup_max_count: int = 3
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,17 @@ class LLMSettings:
     model: str
     timeout: float
     user_agent: str
+    fast_model: str = ""
+
+
+@dataclass(frozen=True)
+class BrowseGuardSettings:
+    enabled: bool = True
+    threshold_seconds: float = 180
+    cooldown_minutes: float = 15
+    post_leisure_window_minutes: float = 90
+    min_leisure_minutes: float = 5
+    continue_durations_minutes: tuple[int, ...] = (15, 30, 45)
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,7 @@ class JournalSettings:
     directory: Path | None = None
     filename_format: str = "%Y-%m-%d.md"
     section_heading: str = "## 工作复盘"
+    todo_heading: str = "## 今日待办"
 
 
 @dataclass(frozen=True)
@@ -118,6 +134,7 @@ class Settings:
     reward_presets: tuple[RewardPreset, ...] = ()
     bonus_presets: tuple[BonusPreset, ...] = ()
     journal: JournalSettings = JournalSettings()
+    browse_guard: BrowseGuardSettings = BrowseGuardSettings()
 
 
 def object_value(value: object, key: str) -> dict[str, object]:
@@ -178,6 +195,21 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
     aw = object_value(data["activitywatch"], "activitywatch")
     work = object_value(data["work"], "work")
     distraction = object_value(data["distraction"], "distraction")
+    leisure = {"exempt_processes": []} | object_value(data.get("leisure", {}), "leisure")
+    defaults = BrowseGuardSettings()
+    browse = {
+        "enabled": defaults.enabled,
+        "threshold_seconds": defaults.threshold_seconds,
+        "cooldown_minutes": defaults.cooldown_minutes,
+        "post_leisure_window_minutes": defaults.post_leisure_window_minutes,
+        "min_leisure_minutes": defaults.min_leisure_minutes,
+        "continue_durations_minutes": list(defaults.continue_durations_minutes),
+    } | object_value(data.get("browse_guard", {}), "browse_guard")
+    if not isinstance(browse["enabled"], bool):
+        raise ValueError("browse_guard.enabled 必须是布尔值")
+    durations = browse["continue_durations_minutes"]
+    if not isinstance(durations, list) or not durations or not all(type(v) is int and v > 0 for v in durations):
+        raise ValueError("browse_guard.continue_durations_minutes 必须是非空的正整数数组")
     privacy = object_value(data["privacy"], "privacy")
     browsers = object_value(privacy["browser_processes"], "browser_processes")
     title_rules = work["title_rules"]
@@ -217,6 +249,21 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         number(triggers, "day_rollover_min_minutes", 0, 1440) * 60
         if "day_rollover_min_minutes" in triggers and triggers["day_rollover_min_minutes"] is not None
         else 300.0
+    )
+    warmup_seconds = (
+        number(triggers, "warmup_minutes", 0.5, 30) * 60
+        if "warmup_minutes" in triggers and triggers["warmup_minutes"] is not None
+        else 180.0
+    )
+    followup_seconds = (
+        number(triggers, "distraction_followup_seconds", 15, 1800)
+        if "distraction_followup_seconds" in triggers and triggers["distraction_followup_seconds"] is not None
+        else 150.0
+    )
+    followup_max_count = (
+        integer(triggers, "distraction_followup_max", 0, 10)
+        if "distraction_followup_max" in triggers and triggers["distraction_followup_max"] is not None
+        else 3
     )
     llm = object_value(data["llm"], "llm")
     protocol = string(llm, "api_protocol").casefold()
@@ -260,7 +307,8 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         j_dir = (path.parent / raw_dir).resolve() if raw_dir else None
         j_fmt = string(raw_journal, "filename_format") if "filename_format" in raw_journal else "%Y-%m-%d.md"
         j_heading = string(raw_journal, "section_heading") if "section_heading" in raw_journal else "## 工作复盘"
-        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading)
+        todo_heading = string(raw_journal, "todo_heading") if "todo_heading" in raw_journal else journal.todo_heading
+        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading, todo_heading)
     return Settings(
         (path.parent / string(data, "database")).resolve(),
         WatchSettings(endpoint(aw, loopback=True), string(aw, "hostname", empty=True),
@@ -270,7 +318,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         Rules(names(work, "processes"), names(work, "domains"), tuple(titles),
               names(distraction, "processes"), names(distraction, "domains"),
               excluded_apps, names(privacy, "exclude_domains"),
-              {key.casefold(): string(browsers, key).casefold() for key in browsers}),
+              {key.casefold(): string(browsers, key).casefold() for key in browsers}, names(leisure, "exempt_processes")),
         CaptureSettings(capture["enabled"], number(capture, "interval_minutes", 0.01, 1440) * 60,
                         int(number(capture, "max_edge", 128, 4096)),
                         int(number(capture, "jpeg_quality", 1, 95)),
@@ -280,14 +328,20 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
                  number(triggers, "distraction_seconds", 1, 86400),
                  number(triggers, "recall_cooldown_minutes", 0, 1440) * 60,
                  penalty, number(triggers, "recall_penalty_value", 0, 1 if penalty == "ratio" else 1440),
-                 max_away_recall, day_start_hour, day_rollover_min),
+                 max_away_recall, day_start_hour, day_rollover_min,
+                 warmup_seconds, followup_seconds, followup_max_count),
         LLMSettings(protocol, endpoint(llm), header(llm, "api_key") or os.getenv("KIMI_API_KEY", ""),
                     string(llm, "model"), number(llm, "timeout", 0.1, 600),
-                    header(llm, "user_agent") if "user_agent" in llm else ""),
+                    header(llm, "user_agent") if "user_agent" in llm else "",
+                    string(llm, "fast_model", empty=True) if "fast_model" in llm else ""),
         Scoring(passing, partial, *(number(scoring, f"{tier}_ratio", 0, 1)
                                    for tier in ("pass", "partial", "fail", "skip", "fallback"))),
         string(reward, "unit"), Decimal(str(number(reward, "amount_per_hour", 0, 1_000_000))),
         tuple(presets),
         tuple(bonuses),
         journal,
+        BrowseGuardSettings(browse["enabled"], number(browse, "threshold_seconds", 15, 7200),
+                            number(browse, "cooldown_minutes", 0, 1440),
+                            number(browse, "post_leisure_window_minutes", 0, 720),
+                            number(browse, "min_leisure_minutes", 0, 240), tuple(durations)),
     )

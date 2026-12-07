@@ -1,17 +1,55 @@
+from collections.abc import Callable
+from ctypes import WinDLL, c_long
+from ctypes import wintypes as w
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 from threading import Thread
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
+from typing import Literal
 
 from PIL import Image, ImageDraw
 import pystray
 
 from llm_client import Question
+from screen_capture import native
 
 
 log = logging.getLogger(__name__)
+BrowseAction = Literal["continue", "finish", "mute", "dismiss"]
 TITLE = "工作记账助手"
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+SW_SHOWNOACTIVATE = 4
+GA_ROOT = 2
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+
+
+def _show_noactivate_topmost(window: tk.Toplevel) -> None:
+    window.update_idletasks()
+    try:
+        user = WinDLL("user32", use_last_error=True)
+        get_ancestor = native(user, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        get_long = native(user, "GetWindowLongW", c_long, w.HWND, w.INT)
+        set_long = native(user, "SetWindowLongW", c_long, w.HWND, w.INT, c_long)
+        set_pos = native(user, "SetWindowPos", w.BOOL, w.HWND, w.HWND, w.INT, w.INT, w.INT, w.INT, w.UINT)
+        show_window = native(user, "ShowWindow", w.BOOL, w.HWND, w.INT)
+        hwnd = get_ancestor(window.winfo_id(), GA_ROOT) or window.winfo_id()
+        ex_style = get_long(hwnd, GWL_EXSTYLE)
+        set_long(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
+        set_pos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        show_window(hwnd, SW_SHOWNOACTIVATE)
+    except OSError:
+        window.attributes("-topmost", True)
+        window.deiconify()
 
 
 class Desktop:
@@ -21,9 +59,14 @@ class Desktop:
         self.icon: pystray.Icon | None = None
         self.modal = False
         self._quiz_window: tk.Toplevel | None = None
+        self._browse_window: tk.Toplevel | None = None
         self._quiz_mode: str = ""
         self._busy_timer: str | None = None
         self._busy_bar: ttk.Progressbar | None = None
+        self._anchor_window: tk.Toplevel | None = None
+        self._anchor_timer: str | None = None
+        self._anchor_status_var: tk.StringVar | None = None
+        self._anchor_status_label: tk.Label | None = None
 
     def start_tray(self, commands, enqueue) -> None:
         def wrap(fn):
@@ -362,7 +405,8 @@ class Desktop:
         window.lift()
         window.focus_force()
 
-    def quiz(self, title: str, questions: list[Question], complete, hint: str = "") -> None:
+    def quiz(self, title: str, questions: list[Question], complete, hint: str = "",
+             *, submit_label: str = "提交答案") -> None:
         window = self._prepare_quiz_window(title, "quiz")
         panel = ttk.Frame(window, padding=18)
         panel.pack(fill="both", expand=True)
@@ -402,7 +446,7 @@ class Desktop:
                 return
             finish(answers)
 
-        ttk.Button(buttons, text="提交答案", command=submit).pack(side="right")
+        ttk.Button(buttons, text=submit_label, command=submit).pack(side="right")
         ttk.Button(buttons, text="跳过", command=lambda: finish(None)).pack(side="right", padx=(0, 8))
 
         if hint:
@@ -420,12 +464,48 @@ class Desktop:
         canvas.pack(side="left", fill="both", expand=True)
 
         question_labels: list[ttk.Label] = []
+        suggestion_buttons: list[tk.Button] = []
         for index, question in enumerate(questions, start=1):
             label = ttk.Label(content, text=f"{index}. {question['question']}", wraplength=560,
                               justify="left", font=("Microsoft YaHei UI", 10))
             label.pack(fill="x", pady=(0, 6))
             question_labels.append(label)
             editor = tk.Text(content, height=4, width=58, wrap="word", font=("Microsoft YaHei UI", 10), undo=False)
+            suggestions = question.get("suggestions") or []
+            if suggestions:
+                sug_box = ttk.Frame(content)
+                sug_box.pack(fill="x", pady=(0, 8))
+                ttk.Label(sug_box, text="快捷起步（点一下填入，可直接提交或微调）：",
+                          foreground="#174b41", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 4))
+                for text in suggestions[:3]:
+                    def pick(chosen=text, target=editor):
+                        target.delete("1.0", "end")
+                        target.insert("1.0", chosen)
+                        target.mark_set("insert", "end")
+                        target.focus_set()
+                        feedback.configure(text="")
+
+                    btn = tk.Button(
+                        sug_box,
+                        text=f"→ {text}",
+                        command=pick,
+                        anchor="w",
+                        justify="left",
+                        wraplength=540,
+                        bg="#eef5f3",
+                        activebackground="#dcece7",
+                        fg="#174b41",
+                        activeforeground="#0f362e",
+                        relief="solid",
+                        bd=1,
+                        highlightthickness=0,
+                        padx=10,
+                        pady=5,
+                        cursor="hand2",
+                        font=("Microsoft YaHei UI", 9),
+                    )
+                    btn.pack(fill="x", pady=(0, 4))
+                    suggestion_buttons.append(btn)
             editor.pack(fill="x", pady=(0, 12))
             editors.append(editor)
 
@@ -442,6 +522,8 @@ class Desktop:
             wrap = max(320, event.width - 6)
             for label in question_labels:
                 label.configure(wraplength=wrap)
+            for btn in suggestion_buttons:
+                btn.configure(wraplength=max(280, event.width - 28))
             sync_scroll()
 
         content.bind("<Configure>", sync_scroll)
@@ -475,7 +557,364 @@ class Desktop:
         window.focus_force()
         editors[0].focus_set()
 
+    def show_followup(
+        self,
+        *,
+        attempt: int,
+        max_attempts: int,
+        stayed_minutes: float,
+        step_text: str,
+        is_user_step: bool,
+        deduction_minutes: float,
+        on_return,
+        on_dismiss,
+    ) -> None:
+        title = f"回到任务 · 轻提醒（{attempt}/{max_attempts}）"
+        window = self._prepare_quiz_window(title, "followup")
+        window.resizable(False, False)
+        panel = ttk.Frame(window, padding=18)
+        panel.pack(fill="both", expand=True)
+
+        handled = False
+
+        def handle_return():
+            nonlocal handled
+            if handled:
+                return
+            handled = True
+            on_return()
+
+        def handle_dismiss():
+            nonlocal handled
+            if handled:
+                return
+            handled = True
+            self.close_quiz_window()
+            on_dismiss()
+
+        footer = ttk.Frame(panel)
+        footer.pack(side="bottom", fill="x", pady=(14, 0))
+        ttk.Label(footer, text="Enter 一键切回 · Esc 稍后", foreground="#6b7280",
+                  font=("Microsoft YaHei UI", 9)).pack(side="left")
+        ttk.Button(footer, text="一键切回工作", command=handle_return).pack(side="right")
+        ttk.Button(footer, text="稍后", command=handle_dismiss).pack(side="right", padx=(0, 8))
+
+        ttk.Label(
+            panel,
+            text=f"刚才仍在娱乐页面停留了约 {stayed_minutes:.1f} 分钟，先切回去动手吧。",
+            wraplength=440,
+            justify="left",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        if deduction_minutes > 0:
+            ttk.Label(
+                panel,
+                text=f"本次二次拉回已扣减当前区块 {deduction_minutes:.1f} 分钟。",
+                foreground="#a13525",
+                wraplength=440,
+                justify="left",
+                font=("Microsoft YaHei UI", 9),
+            ).pack(anchor="w", pady=(0, 10))
+
+        card = tk.Frame(panel, bg="#174b41", bd=0)
+        card.pack(fill="x", pady=(2, 0))
+        inner = tk.Frame(card, bg="#eef5f3", padx=12, pady=10)
+        inner.pack(fill="both", expand=True, padx=(4, 1), pady=1)
+        heading = "你刚才定好的最小一步：" if is_user_step else "打断前正在处理："
+        tk.Label(inner, text=heading, bg="#eef5f3", fg="#174b41",
+                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+        clean_step = " ".join(step_text.strip().split())[:220] or "回到上一个工作窗口，先做 2 分钟热身"
+        tk.Label(inner, text=clean_step, bg="#eef5f3", fg="#111827",
+                 font=("Microsoft YaHei UI", 10), wraplength=410, justify="left", anchor="w").pack(fill="x")
+
+        window.protocol("WM_DELETE_WINDOW", handle_dismiss)
+        window.bind("<Escape>", lambda event: handle_dismiss())
+        window.bind("<Return>", lambda event: handle_return())
+        window.update_idletasks()
+        width = max(480, window.winfo_reqwidth())
+        height = max(190, window.winfo_reqheight())
+        window.minsize(width, height)
+        self._center_window(window, width, height)
+        window.deiconify()
+        window.attributes("-topmost", True)
+        window.lift()
+        window.focus_force()
+
+    def close_browse_guard(self) -> None:
+        if self._browse_window is not None:
+            self._browse_window.destroy()
+            self._browse_window = None
+
+    def focus_browse_guard(self) -> None:
+        if self._browse_window is not None:
+            self._browse_window.lift()
+            self._browse_window.focus_force()
+
+    def show_browse_guard(self, question: Question, background: str, todos: list[str], durations: tuple[int, ...],
+                          complete: Callable[[BrowseAction, int, str], None], *, return_to_work: bool = False) -> None:
+        self.close_browse_guard()
+        window = tk.Toplevel(self.root)
+        self._browse_window = window
+        window.withdraw()
+        window.title("有意放松 / 刷网页")
+        bg, card, ink, muted = "#172421", "#263a34", "#eef6f2", "#b8cec5"
+        font = ("Microsoft YaHei UI", 10)
+        panel = tk.Frame(window, bg=bg, padx=16, pady=14)
+        panel.pack(fill="both", expand=True)
+
+        footer = tk.Frame(panel, bg=bg)
+        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        feedback = tk.Label(footer, text="写一句或点选一项 · Ctrl+Enter 有意继续", bg=bg, fg=muted, font=font)
+        feedback.pack(anchor="w", pady=(0, 6))
+        buttons = tk.Frame(footer, bg=bg)
+        buttons.pack(fill="x")
+        duration = ttk.Combobox(buttons, state="readonly", width=5, values=[str(minutes) for minutes in durations])
+        duration.current(0)
+        duration.pack(side="left")
+        tk.Label(buttons, text="分钟", bg=bg, fg=muted, font=font).pack(side="left", padx=(4, 8))
+
+        def finish(action: BrowseAction) -> str:
+            answer = editor.get("1.0", "end-1c").strip() if action != "dismiss" else ""
+            if action == "continue" and not answer:
+                feedback.configure(text="挑一句或写下这段时间想做什么。")
+                editor.focus_set()
+                return "break"
+            if len(answer) > 500:
+                feedback.configure(text="这条表达最多 500 字。")
+                return "break"
+            minutes = durations[duration.current()]
+            self.close_browse_guard()
+            complete(action, minutes, answer)
+            return "break"
+
+        ttk.Button(buttons, text="有意继续", command=lambda: finish("continue")).pack(side="left")
+        ttk.Button(buttons, text="今晚免打扰", command=lambda: finish("mute")).pack(side="right")
+        ttk.Button(buttons, text="收尾 / 切回工作" if return_to_work else "收尾 / 换件事做",
+                   command=lambda: finish("finish")).pack(side="right", padx=8)
+
+        context = tk.Label(panel, text=background, bg=card, fg=muted, padx=10, pady=8, font=font,
+                           wraplength=520, justify="left", anchor="w")
+        context.pack(fill="x", pady=(0, 10))
+        body = tk.Frame(panel, bg=bg)
+        body.pack(fill="both", expand=True)
+        canvas = tk.Canvas(body, bg=bg, borderwidth=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body, command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        content = tk.Frame(canvas, bg=bg)
+        body_id = canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(body_id, width=event.width))
+
+        tk.Label(content, text=question["question"], bg=bg, fg=ink, font=(font[0], 12, "bold"), wraplength=510,
+                 anchor="w", justify="left").pack(fill="x", pady=(0, 8))
+        editor = tk.Text(content, height=4, width=40, wrap="word", font=font, bg=card, fg=ink,
+                         insertbackground=ink, padx=8, pady=6, borderwidth=0)
+
+        def pick(text: str) -> None:
+            editor.delete("1.0", "end")
+            editor.insert("1.0", text)
+            editor.focus_set()
+            feedback.configure(text="Ctrl+Enter 有意继续 · Esc 关闭")
+
+        for text in question.get("suggestions", []):
+            tk.Button(content, text=text, command=lambda chosen=text: pick(chosen), bg=card, fg=ink,
+                      activebackground="#365047", activeforeground=ink, anchor="w", padx=8, pady=4,
+                      cursor="hand2", relief="flat", font=font).pack(fill="x", pady=(0, 4))
+        if todos:
+            tasks = tk.Frame(content, bg=bg)
+            tasks.pack(fill="x", pady=(6, 4))
+            tk.Label(tasks, text="今日待办", bg=bg, fg=muted, font=font).grid(row=0, column=0, sticky="w", columnspan=2)
+            for index, text in enumerate(todos[:5]):
+                ttk.Button(tasks, text=text[:19] + ("…" if len(text) > 19 else ""),
+                           command=lambda chosen=text: pick(chosen)).grid(
+                    row=1 + index // 2, column=index % 2, sticky="w", padx=(0, 6), pady=2,
+                )
+        editor.pack(fill="x", pady=(6, 0))
+
+        window.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-int(event.delta / 120), "units"))
+        window.bind("<Escape>", lambda event: finish("dismiss"))
+        window.bind("<Control-Return>", lambda event: finish("continue"))
+        editor.bind("<Control-Return>", lambda event: finish("continue"))
+        window.protocol("WM_DELETE_WINDOW", lambda: finish("dismiss"))
+        self._center_window(window, 620, 470 if todos else 365)
+        window.minsize(460, 260)
+        window.attributes("-topmost", True)
+        window.deiconify()
+        self.focus_browse_guard()
+        editor.focus_set()
+
+    def _cancel_anchor_timer(self) -> None:
+        if self._anchor_timer is not None:
+            try:
+                self.root.after_cancel(self._anchor_timer)
+            except tk.TclError:
+                pass
+            self._anchor_timer = None
+
+    def anchor_bar_visible(self) -> bool:
+        window = self._anchor_window
+        return window is not None and window.winfo_exists()
+
+    def close_anchor_bar(self) -> None:
+        self._cancel_anchor_timer()
+        window = self._anchor_window
+        self._anchor_window = None
+        self._anchor_status_var = None
+        self._anchor_status_label = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    def show_anchor_bar(self, step_text: str, duration_seconds: float, *, status: str = "",
+                        on_finish=None, on_close=None) -> None:
+        self.close_anchor_bar()
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.overrideredirect(True)
+        window.attributes("-topmost", True)
+        self._anchor_window = window
+
+        def dismiss():
+            self.close_anchor_bar()
+            if on_close is not None:
+                on_close()
+
+        outer = tk.Frame(window, bg="#174b41", bd=0)
+        outer.pack(fill="both", expand=True)
+        body = tk.Frame(outer, bg="#f7faf9", padx=12, pady=9)
+        body.pack(fill="both", expand=True, padx=(4, 1), pady=1)
+
+        header = tk.Frame(body, bg="#f7faf9")
+        header.pack(fill="x", pady=(0, 4))
+        total_secs = max(1, int(round(duration_seconds)))
+        mins_label = max(1, round(total_secs / 60))
+        title_label = tk.Label(
+            header,
+            text=f"回到工作 · 先专注 {mins_label} 分钟",
+            bg="#f7faf9",
+            fg="#174b41",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        title_label.pack(side="left")
+
+        close_btn = tk.Label(
+            header,
+            text="×",
+            bg="#f7faf9",
+            fg="#6b7280",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            cursor="hand2",
+            padx=4,
+        )
+        close_btn.pack(side="right")
+        close_btn.bind("<Button-1>", lambda _e: dismiss())
+
+        timer_var = tk.StringVar(value=f"{total_secs // 60:02d}:{total_secs % 60:02d}")
+        timer_label = tk.Label(
+            header,
+            textvariable=timer_var,
+            bg="#f7faf9",
+            fg="#174b41",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=6,
+        )
+        timer_label.pack(side="right")
+
+        clean_step = " ".join(step_text.strip().split())
+        if len(clean_step) > 120:
+            clean_step = clean_step[:119] + "…"
+        step_label = tk.Label(
+            body,
+            text=f"下一步：{clean_step or '先回到任务推进一小步'}",
+            bg="#f7faf9",
+            fg="#111827",
+            font=("Microsoft YaHei UI", 9),
+            wraplength=330,
+            justify="left",
+            anchor="w",
+        )
+        step_label.pack(fill="x")
+
+        status_var = tk.StringVar(value=status)
+        status_label = tk.Label(
+            body,
+            textvariable=status_var,
+            bg="#f7faf9",
+            fg="#4b5563",
+            font=("Microsoft YaHei UI", 8),
+            wraplength=330,
+            justify="left",
+            anchor="w",
+        )
+        if status:
+            status_label.pack(fill="x", pady=(4, 0))
+        self._anchor_status_var = status_var
+        self._anchor_status_label = status_label
+
+        drag_origin = [0, 0]
+
+        def start_drag(event):
+            drag_origin[0] = event.x_root - window.winfo_x()
+            drag_origin[1] = event.y_root - window.winfo_y()
+
+        def on_drag(event):
+            nx = max(0, event.x_root - drag_origin[0])
+            ny = max(0, event.y_root - drag_origin[1])
+            window.geometry(f"+{nx}+{ny}")
+
+        for widget in (body, header, title_label, timer_label, step_label, status_label):
+            widget.bind("<ButtonPress-1>", start_drag)
+            widget.bind("<B1-Motion>", on_drag)
+
+        window.update_idletasks()
+        width = max(360, min(400, window.winfo_reqwidth()))
+        height = window.winfo_reqheight()
+        screen_w = window.winfo_screenwidth()
+        x = max(12, screen_w - width - 24)
+        y = 18
+        window.geometry(f"{width}x{height}+{x}+{y}")
+        _show_noactivate_topmost(window)
+
+        remaining = total_secs
+
+        def tick():
+            nonlocal remaining
+            if self._anchor_window is not window or not window.winfo_exists():
+                self._anchor_timer = None
+                return
+            remaining -= 1
+            if remaining > 0:
+                timer_var.set(f"{remaining // 60:02d}:{remaining % 60:02d}")
+                self._anchor_timer = self.root.after(1000, tick)
+                return
+            timer_var.set("已进入状态 ✓")
+            if on_finish is not None:
+                on_finish()
+            self._anchor_timer = self.root.after(2500, dismiss)
+
+        self._anchor_timer = self.root.after(1000, tick)
+
+    def update_anchor_status(self, text: str, *, highlight: bool = False) -> None:
+        window = self._anchor_window
+        if window is None or not window.winfo_exists() or self._anchor_status_var is None or self._anchor_status_label is None:
+            return
+        self._anchor_status_var.set(text)
+        self._anchor_status_label.configure(fg="#a13525" if highlight else "#4b5563")
+        if text and not self._anchor_status_label.winfo_ismapped():
+            self._anchor_status_label.pack(fill="x", pady=(4, 0))
+        elif not text and self._anchor_status_label.winfo_ismapped():
+            self._anchor_status_label.pack_forget()
+        window.update_idletasks()
+        x, y = window.winfo_x(), window.winfo_y()
+        width = max(360, min(400, window.winfo_reqwidth()))
+        height = window.winfo_reqheight()
+        window.geometry(f"{width}x{height}+{x}+{y}")
+
     def stop(self) -> None:
+        self.close_anchor_bar()
+        self.close_browse_guard()
         self.close_quiz_window()
         if self.icon:
             self.icon.stop()

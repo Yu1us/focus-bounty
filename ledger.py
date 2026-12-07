@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS tracking (
     deduction_seconds REAL NOT NULL DEFAULT 0,
     last_recall_at REAL NOT NULL DEFAULT 0,
     last_signal TEXT NOT NULL DEFAULT '',
-    paused_until REAL NOT NULL DEFAULT 0
+    paused_until REAL NOT NULL DEFAULT 0,
+    browse_muted_until REAL NOT NULL DEFAULT 0,
+    intentional_until REAL NOT NULL DEFAULT 0,
+    intentional_note TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS redemptions (
     id INTEGER PRIMARY KEY,
@@ -54,6 +57,9 @@ class Checkpoint:
     last_recall_at: float
     last_signal: str
     paused_until: float = 0.0
+    browse_muted_until: float = 0.0
+    intentional_until: float = 0.0
+    intentional_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,10 +92,17 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.reward_per_hour = reward_per_hour
         self.db.executescript(SCHEMA)
-        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(tracking)").fetchall()}
-        if "paused_until" not in columns:
-            with self.db:
-                self.db.execute("ALTER TABLE tracking ADD COLUMN paused_until REAL NOT NULL DEFAULT 0")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(tracking)")}
+            for name, declaration in (
+                ("paused_until", "REAL NOT NULL DEFAULT 0"),
+                ("browse_muted_until", "REAL NOT NULL DEFAULT 0"),
+                ("intentional_until", "REAL NOT NULL DEFAULT 0"),
+                ("intentional_note", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in columns:
+                    self.db.execute(f"ALTER TABLE tracking ADD COLUMN {name} {declaration}")
 
     def close(self) -> None:
         self.db.close()
@@ -98,9 +111,17 @@ class Ledger:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO tracking (id, anchor) VALUES (1, ?)", (time(),))
             row = self.db.execute(
-                "SELECT anchor, deduction_seconds, last_recall_at, last_signal, paused_until FROM tracking"
+                "SELECT anchor, deduction_seconds, last_recall_at, last_signal, paused_until, "
+                "browse_muted_until, intentional_until, intentional_note FROM tracking"
             ).fetchone()
         return Checkpoint(*row)
+
+    def set_browse_state(self, muted_until: float, intentional_until: float, intentional_note: str) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE tracking SET browse_muted_until = ?, intentional_until = ?, intentional_note = ? WHERE id = 1",
+                (muted_until, intentional_until, intentional_note),
+            )
 
     def remember_recall(self, fired_at: float, signal: str) -> None:
         with self.db:
@@ -239,7 +260,10 @@ class Ledger:
         return settled
 
     def record_recall(self, block: Block, checkpoint: Checkpoint, trigger: str, deduction: float,
-                      questions: list[Question], answers: list[str], grade: Grade | None) -> None:
+                      questions: list[Question], answers: list[str], grade: Grade | None,
+                      *, status: str | None = None, comment: str | None = None) -> None:
+        final_status = status if status is not None else (grade.level if grade else "skipped")
+        final_comment = comment if comment is not None else (grade.comment if grade else "")
         with self.db:
             update = self.db.execute("UPDATE tracking SET deduction_seconds = deduction_seconds + ? "
                                      "WHERE id = 1 AND anchor = ?", (deduction, checkpoint.anchor))
@@ -249,9 +273,9 @@ class Ledger:
                 """INSERT INTO work (kind, trigger_type, status, started_at, ended_at, raw_seconds,
                    deduction_seconds, main_app, trace, questions, answers, score, comment)
                    VALUES ('recall', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (trigger, grade.level if grade else "skipped", block.start, block.end, block.raw_seconds, deduction,
+                (trigger, final_status, block.start, block.end, block.raw_seconds, deduction,
                  block.main_app, serialize(block.trace), serialize(questions), serialize(answers),
-                 grade.score if grade else None, grade.comment if grade else ""),
+                 grade.score if grade else None, final_comment),
             )
 
     def balance(self) -> int:

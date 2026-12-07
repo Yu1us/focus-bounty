@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from bisect import bisect_right
 import json
@@ -55,6 +55,11 @@ class Snapshot:
     capture_ready: bool
     has_web: bool
     recall: tuple[str, float] | None
+    distraction_trace: list[dict[str, str | float]] = field(default_factory=list)
+    distraction_since: float | None = None
+    distraction_is_web: bool = False
+    leisure_events: list[Span] = field(default_factory=list)
+    leisure_since: float | None = None
 
 
 BROWSER_TITLES = (
@@ -87,6 +92,8 @@ def classify(data: dict[str, object], rules: Rules, tab: Event | None = None) ->
     if not browser:
         if name in rules.work_apps:
             return Context(app, title, "work")
+        if name in rules.leisure_apps:
+            return Context(app, title, "leisure")
         if name in rules.distraction_apps:
             return Context(app, title, "distraction")
         return unknown
@@ -110,6 +117,8 @@ def classify(data: dict[str, object], rules: Rules, tab: Event | None = None) ->
             or any((not domain or domain_matches(host, domain)) and pattern.search(page)
                    for domain, pattern in rules.work_titles)):
         return Context(app, title, "work", browser, page, safe_url, raw_url)
+    if name in rules.leisure_apps:
+        return Context(app, title, "leisure", browser, page, safe_url)
     if name in rules.distraction_apps or any(domain_matches(host, domain) for domain in rules.distraction_domains):
         return Context(app, title, "distraction", browser, page, safe_url)
     return unknown
@@ -143,12 +152,12 @@ def contexts(windows: list[Event], web: dict[str, list[Event]], rules: Rules) ->
     return result
 
 
-def active_work(spans: list[Span], afk: list[Event], anchor: float) -> list[Span]:
+def active_spans(spans: list[Span], afk: list[Event], anchor: float, kind: str) -> list[Span]:
     result = []
     index = 0
     active = [event for event in afk if event.data.get("status") == "not-afk"]
     for span in spans:
-        if span.context.kind != "work" or span.end <= anchor:
+        if span.context.kind != kind or span.end <= anchor:
             continue
         while index < len(active) and active[index].end <= span.start:
             index += 1
@@ -160,6 +169,15 @@ def active_work(spans: list[Span], afk: list[Event], anchor: float) -> list[Span
                 result.append(Span(start, end, span.context))
             candidate += 1
     return result
+
+
+def distraction_start(spans: list[Span], since: float, *, web_only: bool = False) -> float:
+    for span in reversed(spans):
+        if (span.end <= since - 1.5 or span.context.kind != "distraction"
+                or (web_only and not span.context.browser)):
+            break
+        since = min(since, span.start)
+    return since
 
 
 class AWTracker:
@@ -200,7 +218,7 @@ class AWTracker:
         except (ValueError, TypeError, KeyError, OverflowError):
             raise AWError("ActivityWatch 返回了无法解析的事件") from None
 
-    def poll(self, anchor: float) -> Snapshot:
+    def poll(self, anchor: float, *, guard_only: bool = False) -> Snapshot:
         rules = self.settings.rules
         host = self.settings.aw.hostname or str(self._get("info")["hostname"])
         buckets = {key.casefold(): key for key in self._get("buckets/")}
@@ -211,7 +229,11 @@ class AWTracker:
 
         now = time()
         triggers = self.settings.triggers
-        lookback = min(anchor, now - max(300, triggers.away_seconds + 30, triggers.distraction_seconds + 30))
+        recent_start = now - max(300, self.settings.browse_guard.threshold_seconds + 30,
+                                 self.settings.poll_seconds * 3)
+        lookback = recent_start if guard_only else min(
+            anchor, recent_start, now - triggers.away_seconds - 30, now - triggers.distraction_seconds - 30,
+        )
         raw_windows = self._events(window_id, lookback, now)
         raw_afk = self._events(afk_id, lookback, now)
         web = {}
@@ -222,31 +244,48 @@ class AWTracker:
 
         spans = contexts(bounded(raw_windows, lookback, now),
                          {key: bounded(events, lookback, now) for key, events in web.items()}, rules)
-        work = active_work(spans, bounded(raw_afk, lookback, now), anchor)
+        afk_spans = bounded(raw_afk, lookback, now)
+        work = [] if guard_only else active_spans(spans, afk_spans, anchor, "work")
+        leisure_events = active_spans(spans, afk_spans, recent_start, "leisure")
+        distraction_trace = [
+            {"app": span.context.app, "title": (span.context.page_title or span.context.title)[:240],
+             "url": span.context.url[:420], "seconds": round(span.end - span.start, 1)}
+            for span in active_spans(spans, afk_spans, recent_start, "distraction")[-40:]
+        ]
         if not raw_windows or not raw_afk:
-            return Snapshot(now, work, None, False, False, bool(web), None)
+            return Snapshot(now, work, None, False, False, bool(web), None,
+                            distraction_trace=distraction_trace, leisure_events=leisure_events)
         window, afk = raw_windows[-1], raw_afk[-1]
         active = (afk.data.get("status") == "not-afk"
                   and now - afk.end <= self.settings.aw.afk_timeout_seconds + 5)
         if now - window.end > 6:
-            return Snapshot(now, work, None, active, False, bool(web), None)
+            return Snapshot(now, work, None, active, False, bool(web), None,
+                            distraction_trace=distraction_trace, leisure_events=leisure_events)
 
         browser = rules.browsers.get(basename(str(window.data.get("app", ""))).casefold(), "")
         recent_tabs = web.get(browser, [])
         latest_tab = recent_tabs[-1] if recent_tabs and now - recent_tabs[-1].end <= 95 else None
         current = classify(window.data, rules, latest_tab)
         since = max(window.start, latest_tab.start) if latest_tab else window.start
-        if current.kind == "distraction" and active:
-            for span in reversed(spans):
-                if span.end <= since - 1.5 or span.context.kind != "distraction":
-                    break
-                since = min(since, span.start)
-            since = max(since, afk.start)
-            if now - since >= triggers.distraction_seconds:
-                return Snapshot(now, work, current, active, False, bool(web), ("distraction", since))
-
+        web_distraction = current.kind == "distraction" and bool(current.browser)
+        distraction_since = None
+        leisure_since = None
         recall = None
-        if current.kind == "work" and active and len(raw_afk) > 1:
+        if current.kind == "distraction" and active:
+            recall_since = max(distraction_start(spans, since), afk.start)
+            distraction_since = (max(distraction_start(spans, since, web_only=True), afk.start)
+                                 if web_distraction else recall_since)
+            if not guard_only and now - recall_since >= triggers.distraction_seconds:
+                recall = ("distraction", recall_since)
+        if current.kind == "leisure":
+            leisure_since = since
+            for span in reversed(spans):
+                if (span.end <= leisure_since - 1.5 or span.context.kind != "leisure"
+                        or span.context.app.casefold() != current.app.casefold()):
+                    break
+                leisure_since = min(leisure_since, span.start)
+
+        if not guard_only and current.kind == "work" and active and len(raw_afk) > 1:
             away = raw_afk[-2]
             away_duration = afk.start - away.start
             within_max_away = (triggers.max_away_recall_seconds <= 0
@@ -255,5 +294,6 @@ class AWTracker:
                     and away.end >= afk.start - 6 and now - afk.start <= self.settings.poll_seconds * 2 + 5
                     and since <= away.start + 1.5):
                 recall = ("afk_return", away.start)
-        ready = active and now - afk.end <= 15 and current.kind == "work"
-        return Snapshot(now, work, current, active, ready, bool(web), recall)
+        ready = not guard_only and active and now - afk.end <= 15 and current.kind == "work"
+        return Snapshot(now, work, current, active, ready, bool(web), recall, distraction_trace,
+                        distraction_since, web_distraction, leisure_events, leisure_since)

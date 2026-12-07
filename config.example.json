@@ -19,6 +19,17 @@
     "processes": ["steam.exe", "EpicGamesLauncher.exe"],
     "domains": ["bilibili.com", "zhihu.com", "weibo.com", "douyin.com"]
   },
+  "leisure": {
+    "exempt_processes": ["VALORANT-Win64-Shipping.exe", "VALORANT.exe", "RiotClientUx.exe"]
+  },
+  "browse_guard": {
+    "enabled": true,
+    "threshold_seconds": 180,
+    "cooldown_minutes": 15,
+    "post_leisure_window_minutes": 90,
+    "min_leisure_minutes": 5,
+    "continue_durations_minutes": [15, 30, 45]
+  },
   "privacy": {
     "exclude_processes": ["WeChat.exe", "Weixin.exe", "QQ.exe", "QQNT.exe", "TIM.exe", "1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"],
     "exclude_domains": [],
@@ -50,13 +61,17 @@
     "recall_penalty_mode": "minutes",
     "recall_penalty_value": 5,
     "day_start_hour": 4,
-    "day_rollover_min_minutes": 5
+    "day_rollover_min_minutes": 5,
+    "warmup_minutes": 3,
+    "distraction_followup_seconds": 150,
+    "distraction_followup_max": 3
   },
   "llm": {
     "api_protocol": "openai",
     "base_url": "https://api.kimi.com/coding/v1",
     "api_key": "",
     "model": "k3-256k",
+    "fast_model": "",
     "timeout": 90,
     "user_agent": ""
   },
@@ -73,17 +88,18 @@
     "unit": "积分",
     "amount_per_hour": 10,
     "presets": [
-      {"name": "刷视频 / 娱乐 15 分钟", "cost": 5},
-      {"name": "刷视频 / 娱乐 30 分钟", "cost": 10},
-      {"name": "咖啡 / 奶茶 / 小零食", "cost": 15},
-      {"name": "外卖加餐 / 看场电影", "cost": 50},
-      {"name": "心愿单小件 / Steam 游戏", "cost": 150}
+      {"name": "买一份小零食", "cost": 5},
+      {"name": "买一杯咖啡或奶茶", "cost": 10},
+      {"name": "给晚餐加一道菜", "cost": 15},
+      {"name": "买一张电影票", "cost": 50},
+      {"name": "买一件心愿单小件", "cost": 150}
     ]
   },
   "journal": {
     "enabled": false,
     "directory": "",
     "filename_format": "%Y-%m-%d.md",
-    "section_heading": "## 工作复盘"
+    "section_heading": "## 工作复盘",
+    "todo_heading": "## 今日待办"
   }
 }

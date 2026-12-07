@@ -110,6 +110,7 @@ class ScreenCapture:
         self.dwm_attribute = native(dwm, "DwmGetWindowAttribute", c_long, w.HWND, w.DWORD, c_void_p, w.DWORD)
         self.child_callback = WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
         self.enum_children = native(user, "EnumChildWindows", w.BOOL, w.HWND, self.child_callback, w.LPARAM)
+        self.own_pid = os.getpid()
         self._last_skip = ""
 
     @property
@@ -213,7 +214,7 @@ class ScreenCapture:
                 continue
             above_pid = w.DWORD()
             self.thread(above, byref(above_pid))
-            if above_pid.value == pid or self._is_invisible_overlay(above):
+            if above_pid.value == pid or above_pid.value == self.own_pid or self._is_invisible_overlay(above):
                 continue
             bounds = w.RECT()
             if not self.get_rect(above, byref(bounds)) or intersection(area, rect(bounds)):

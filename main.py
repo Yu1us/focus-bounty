@@ -22,11 +22,13 @@ from typing import TypeVar
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import DEFAULT_CONFIG, Settings, load_config
 from focus import Block, build_block, logical_day, logical_day_start, recall_penalty, split_by_day
+from journal import append_browse_note, append_todo, read_open_todos
 from journal import append_entry as append_journal_entry
-from ledger import Ledger, amount_text
-from llm_client import Grade, LLMClient, LLMError, Question
+from ledger import Checkpoint, Ledger, amount_text
+from llm_client import Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
-from ui_popup import Desktop
+from ui_popup import BrowseAction, Desktop
+from window_control import WindowController, WindowRef
 
 
 log = logging.getLogger("work-ledger")
@@ -39,6 +41,64 @@ RESULT = {"passed": "通过", "partial": "部分通过", "failed": "未通过", 
 class Recall:
     trigger: str
     block: Block
+    work_window: WindowRef | None = None
+    distraction_window: WindowRef | None = None
+    work_app: str = ""
+    work_title: str = ""
+    work_browser: str = ""
+
+
+@dataclass
+class DistractionFollowup:
+    next_step: str
+    is_user_step: bool
+    work_app: str
+    work_title: str
+    work_browser: str
+    work_window: WindowRef | None
+    distraction_window: WindowRef | None
+    last_observed_at: float
+    distraction_accum: float = 0.0
+    work_accum: float = 0.0
+    attempts: int = 0
+
+
+@dataclass
+class LeisureSession:
+    app: str
+    started_at: float
+    active_seconds: float
+    last_seen_at: float
+    counted_until: float
+
+
+@dataclass(frozen=True)
+class BrowsePrompt:
+    trace: list[dict[str, str | float]]
+    context: str
+    banner: str
+    automatic: bool
+
+
+def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
+    if not spans:
+        return "", "", ""
+    ctx = spans[-1].context
+    return ctx.app, ctx.title, ctx.browser
+
+
+def _fallback_topic(trace: list[dict[str, str | float]]) -> str:
+    summary = summarize_trace(trace)
+    activities = summary.get("main_activities", [])
+    if activities:
+        top = activities[0]
+        title = str(top.get("title", "")).strip()
+        app = str(top.get("app", "")).removesuffix(".exe").removesuffix(".EXE")
+        if title:
+            return title[:120]
+        if app:
+            return app
+    return "上一个工作任务"
 
 
 @dataclass
@@ -53,6 +113,7 @@ class Quiz:
     started_at: float | None = None
     ended_at: float | None = None
     raw_seconds: float | None = None
+    silent_grading: bool = False
 
 
 class App:
@@ -65,9 +126,12 @@ class App:
         self.monitoring = monitoring
         self.tracker = AWTracker(settings) if monitoring else None
         self.capture = ScreenCapture(settings.capture) if monitoring and settings.capture.enabled else None
+        self.windows = WindowController()
         self.checkpoint = ledger.checkpoint() if monitoring else None
         self.actions: Queue[Callable[[], None]] = Queue()
         self.capture_paused = Event()
+        if self._is_paused():
+            self.capture_paused.set()
         self.quit = False
         self.polling = False
         self.manual = False
@@ -79,6 +143,17 @@ class App:
         self.latest: Snapshot | None = None
         self.aw_problem = ""
         self.quiz: Quiz | None = None
+        self.last_work_window: WindowRef | None = None
+        self.last_distraction_window: WindowRef | None = None
+        self.followup: DistractionFollowup | None = None
+        self.followup_open = False
+        self.leisure_session: LeisureSession | None = None
+        self.recent_leisure: LeisureSession | None = None
+        self.browse_prompt: BrowsePrompt | None = None
+        self.browse_open = False
+        self.browse_cooldown_until = 0.0
+        self.browse_renewals = 0
+        self.distraction_resume_at = 0.0
         self.exit_code = 0
         self.timer: str | None = None
 
@@ -109,6 +184,9 @@ class App:
             ]
             menu_items = [
                 (self._wrap_up_menu_text, self._toggle_wrap_up),
+                ("记一条待办...", self._add_todo),
+                (self._intentional_menu_text, self._toggle_intentional),
+                (self._browse_mute_menu_text, self._toggle_browse_mute),
                 None,
                 ("积分账本", ledger_submenu),
                 ("查看统计", lambda: self.ui.info("工作与奖励统计", self.ledger.stats("all", unit))),
@@ -117,8 +195,7 @@ class App:
             ]
             self.ui.start_tray(menu_items, self.actions.put)
             if self._is_paused():
-                self.capture_paused.set()
-                self.ui.status(self._pause_status_text())
+                self._tracking_status(self._pause_status_text())
                 self.ui.refresh_menu()
                 log.info("托盘已启动（当前处于今日收工状态，%s 自动恢复）", self._resume_label())
             else:
@@ -158,45 +235,54 @@ class App:
                     self._finish_quiz(error=True)
         if self.quit:
             return
-        if self.monitoring and self.checkpoint and self.checkpoint.paused_until > 0:
+        if self.monitoring:
             now = time()
-            if now >= self.checkpoint.paused_until:
+            self._expire_browse_day(now)
+            if 0 < self.checkpoint.paused_until <= now:
                 self._resume_tracking(automatic=True)
-            else:
-                if not self.capture_paused.is_set():
-                    self.capture_paused.set()
-                    self.frames.clear()
+            paused = self._is_paused(now)
+            if paused:
+                self.capture_paused.set()
+                self.frames.clear()
                 if not self.quiz:
-                    self.ui.status(self._pause_status_text())
-                self.timer = self.ui.root.after(125, self._tick)
-                return
-        if self.monitoring and not self.polling and monotonic() >= self.next_poll:
-            self._poll()
+                    self._tracking_status(self._pause_status_text(), now)
+            if (not paused or self._browse_allowed(now)) and not self.polling and monotonic() >= self.next_poll:
+                self._poll()
         self.timer = self.ui.root.after(125, self._tick)
 
     def _poll(self) -> None:
         checkpoint = self.checkpoint
+        guard_only = self._is_paused()
         self.polling = True
         self.next_poll = monotonic() + self.settings.poll_seconds
 
         def read():
-            snapshot = self.tracker.poll(checkpoint.anchor)
-            eligible = (self.capture and snapshot.capture_ready and not self.capture_paused.is_set()
+            snapshot = self.tracker.poll(checkpoint.anchor, guard_only=guard_only)
+            work_win: WindowRef | None = None
+            dist_win: WindowRef | None = None
+            if snapshot.active and snapshot.current:
+                if snapshot.current.kind == "work" and not guard_only:
+                    work_win = self.windows.capture_matching_window(snapshot.current)
+                elif snapshot.current.kind == "distraction":
+                    dist_win = self.windows.capture_matching_window(snapshot.current)
+            eligible = (not guard_only and self.capture and snapshot.capture_ready and not self.capture_paused.is_set()
                         and monotonic() >= self.next_capture and time() - snapshot.now <= 5)
             frame = self.capture.capture(snapshot.current) if eligible else None
-            return snapshot, (time(), frame) if frame else None, bool(eligible)
+            return snapshot, (time(), frame) if frame else None, bool(eligible), work_win, dist_win
 
         def complete(result):
             self.polling = False
-            snapshot, frame, attempted = result
-            if self._is_paused():
-                return
-            if checkpoint.anchor != self.checkpoint.anchor:
+            snapshot, frame, attempted, work_win, dist_win = result
+            if checkpoint.anchor != self.checkpoint.anchor or guard_only != self._is_paused():
                 self.next_poll = 0
                 return
             if self.aw_problem:
                 log.info("ActivityWatch 已重新连接")
                 self.aw_problem = ""
+            if work_win is not None:
+                self.last_work_window = work_win
+            if dist_win is not None:
+                self.last_distraction_window = dist_win
             if frame and not self.capture_paused.is_set():
                 self.frames.append(frame)
                 self.next_capture = monotonic() + self.settings.capture.interval
@@ -210,9 +296,10 @@ class App:
             self.polling = False
             message = str(error) if isinstance(error, AWError) else "ActivityWatch 事件读取失败，正在重连"
             if message != self.aw_problem:
-                self.ui.notify("ActivityWatch", message)
+                if not self._is_paused() and self.leisure_session is None:
+                    self.ui.notify("ActivityWatch", message)
                 self.aw_problem = message
-            self.ui.status(message)
+            self._tracking_status(self._pause_status_text() if self._is_paused() else message)
             self.latest = None
 
         self._background(read, complete, failure)
@@ -254,11 +341,335 @@ class App:
         if self.checkpoint.anchor < cutoff:
             self.ledger.advance_anchor(self.checkpoint, cutoff)
             self.checkpoint = replace(self.checkpoint, anchor=cutoff, deduction=0)
+        self._clear_followup(close_anchor=True)
         self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= cutoff), maxlen=4)
         return replace(snapshot, work=current_work)
 
+    def _clear_followup(self, *, close_anchor: bool = False) -> None:
+        self.followup = None
+        if self.followup_open:
+            self.followup_open = False
+            self.ui.close_quiz_window()
+        if close_anchor:
+            self.ui.close_anchor_bar()
+
+    def _observe_followup(self, snapshot: Snapshot, block: Block | None, progress: float) -> bool:
+        fu = self.followup
+        if fu is None:
+            return False
+        if not block or progress <= 0:
+            self._clear_followup(close_anchor=False)
+            return False
+        dt = max(0.0, min(snapshot.now - fu.last_observed_at, self.settings.poll_seconds * 3))
+        fu.last_observed_at = snapshot.now
+        triggers = self.settings.triggers
+        if snapshot.active and snapshot.current and snapshot.current.kind == "work":
+            fu.work_accum += dt
+            if self.last_work_window is not None:
+                fu.work_window = self.last_work_window
+                fu.work_app = snapshot.current.app
+                fu.work_title = snapshot.current.title
+                fu.work_browser = snapshot.current.browser
+            if fu.work_accum >= triggers.warmup_seconds:
+                log.info("已稳定回到工作 %.1f 分钟，结束娱乐停留跟进", fu.work_accum / 60)
+                self.followup = None
+            return False
+        if snapshot.active and snapshot.current and snapshot.current.kind == "distraction":
+            fu.distraction_accum += dt
+            if self.last_distraction_window is not None:
+                fu.distraction_window = self.last_distraction_window
+            if triggers.followup_max_count <= 0:
+                self.followup = None
+                return False
+            if fu.distraction_accum >= triggers.followup_seconds:
+                stayed = fu.distraction_accum
+                fu.attempts += 1
+                fu.distraction_accum = 0.0
+                deduction = recall_penalty(progress, triggers)
+                self.ledger.record_recall(
+                    block,
+                    self.checkpoint,
+                    "distraction_followup",
+                    deduction,
+                    [],
+                    [],
+                    None,
+                    status="followup",
+                    comment=f"轻量二次拉回第 {fu.attempts} 次",
+                )
+                self.checkpoint = replace(self.checkpoint, deduction=self.checkpoint.deduction + deduction)
+                log.info("触发娱乐停留轻量二次拉回 | 第 %d/%d 次，扣减 %.2f 分钟",
+                         fu.attempts, triggers.followup_max_count, deduction / 60)
+                self._show_followup_card(fu, stayed, deduction)
+                return True
+        return False
+
+    def _show_followup_card(self, fu: DistractionFollowup, stayed_seconds: float, deduction: float) -> None:
+        self.followup_open = True
+        max_attempts = self.settings.triggers.followup_max_count
+
+        def handle_return():
+            self.windows.return_to_work(
+                fu.work_window,
+                fu.distraction_window or self.last_distraction_window,
+                fallback_app=fu.work_app,
+                fallback_title=fu.work_title,
+                fallback_browser=fu.work_browser,
+            )
+            self.ui.close_quiz_window()
+            self.followup_open = False
+            self.ui.show_anchor_bar(
+                fu.next_step,
+                self.settings.triggers.warmup_seconds,
+                status="已切回工作，先坚持几分钟进入状态",
+            )
+            if self.followup is fu:
+                if fu.attempts >= max_attempts:
+                    self.followup = None
+                else:
+                    fu.distraction_accum = 0.0
+                    fu.last_observed_at = time()
+
+        def handle_dismiss():
+            self.followup_open = False
+            if self.followup is fu:
+                if fu.attempts >= max_attempts:
+                    log.info("轻量二次拉回已达上限（%d 次），暂停本次跟进", fu.attempts)
+                    self.followup = None
+                else:
+                    fu.distraction_accum = 0.0
+                    fu.last_observed_at = time()
+
+        self.ui.show_followup(
+            attempt=fu.attempts,
+            max_attempts=max_attempts,
+            stayed_minutes=stayed_seconds / 60,
+            step_text=fu.next_step,
+            is_user_step=fu.is_user_step,
+            deduction_minutes=deduction / 60,
+            on_return=handle_return,
+            on_dismiss=handle_dismiss,
+        )
+
+    def _count_leisure(self, session: LeisureSession, events: list[Span], until: float) -> None:
+        for span in events:
+            end = min(span.end, until)
+            start = max(span.start, session.counted_until)
+            if end > start and span.context.app.casefold() == session.app.casefold():
+                session.active_seconds += end - start
+                session.counted_until = end
+                session.last_seen_at = max(session.last_seen_at, end)
+
+    def _observe_leisure(self, snapshot: Snapshot) -> bool:
+        current = snapshot.current
+        app = current.app if current and current.kind == "leisure" else ""
+        since = snapshot.leisure_since if snapshot.leisure_since is not None else snapshot.now
+        session = self.leisure_session
+        new_session = bool(app) and (session is None or session.app.casefold() != app.casefold()
+                                     or (snapshot.leisure_since is not None and since > session.last_seen_at + 1.5))
+        if session is not None and current is not None and (not app or new_session):
+            self._count_leisure(session, snapshot.leisure_events, since if new_session else snapshot.now)
+            if session.active_seconds >= self.settings.browse_guard.min_leisure_minutes * 60:
+                self.recent_leisure = session
+            self.leisure_session = None
+        if new_session:
+            self.leisure_session = LeisureSession(app, since, 0.0, snapshot.now, since)
+        if self.leisure_session is not None:
+            self._count_leisure(self.leisure_session, snapshot.leisure_events, snapshot.now)
+            if app:
+                self.leisure_session.last_seen_at = snapshot.now
+        return bool(app)
+
+    def _browse_allowed(self, now: float) -> bool:
+        return self.settings.browse_guard.enabled and self.checkpoint.browse_muted_until <= now
+
+    def _next_day_boundary(self, now: float) -> float:
+        hour = self.settings.triggers.day_start_hour
+        return logical_day_start(logical_day(now, hour) + timedelta(days=1), hour)
+
+    def _save_browse_state(self, checkpoint: Checkpoint) -> None:
+        self.ledger.set_browse_state(checkpoint.browse_muted_until, checkpoint.intentional_until, checkpoint.intentional_note)
+        self.checkpoint = checkpoint
+        self.ui.refresh_menu()
+
+    def _expire_browse_day(self, now: float) -> None:
+        checkpoint = self.checkpoint
+        muted = checkpoint.browse_muted_until if checkpoint.browse_muted_until > now else 0.0
+        until = checkpoint.intentional_until
+        if 0 < until <= now:
+            hour = self.settings.triggers.day_start_hour
+            cutoff = logical_day_start(logical_day(now, hour), hour)
+            if until <= cutoff or (self._is_paused(now) and not self._browse_allowed(now)):
+                until = 0.0
+                self.browse_renewals = 0
+        if muted != checkpoint.browse_muted_until or until != checkpoint.intentional_until:
+            self._save_browse_state(replace(checkpoint, browse_muted_until=muted, intentional_until=until,
+                                            intentional_note=checkpoint.intentional_note if until else ""))
+
+    def _tracking_status(self, text: str, now: float | None = None) -> None:
+        now = time() if now is None else now
+        if self.checkpoint.intentional_until > now:
+            text = f"有意继续至 {datetime.fromtimestamp(self.checkpoint.intentional_until):%H:%M} · {text}"
+        self.ui.status(text)
+
+    def _observe_browse(self, snapshot: Snapshot, progress: float) -> bool:
+        now = snapshot.now
+        web = snapshot.active and snapshot.distraction_is_web
+        allowed = self._browse_allowed(now)
+        if self.browse_prompt is not None:
+            if self.browse_prompt.automatic and (not allowed or (not self.browse_open and not web)):
+                self._close_browse()
+            if self.browse_prompt is not None:
+                return True
+        until = self.checkpoint.intentional_until
+        if until > now:
+            return True
+        if until:
+            note = self.checkpoint.intentional_note
+            self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
+            self.distraction_resume_at = until
+            if allowed and web:
+                self.browse_renewals += 1
+                self._start_browse(snapshot, progress=progress, renewal_note=note)
+                return True
+            self.browse_renewals = 0
+        since = snapshot.distraction_since
+        if (allowed and web and progress <= 0 and since is not None and now >= self.browse_cooldown_until
+                and now - since >= self.settings.browse_guard.threshold_seconds):
+            self._start_browse(snapshot)
+            return True
+        return False
+
+    def _close_browse(self) -> None:
+        if self.browse_open:
+            self.browse_cooldown_until = time() + self.settings.browse_guard.cooldown_minutes * 60
+        self.browse_prompt = None
+        self.browse_open = False
+        self.ui.close_browse_guard()
+
+    def _start_browse(self, snapshot: Snapshot | None, *, automatic: bool = True, progress: float = 0.0,
+                      renewal_note: str | None = None) -> None:
+        now = snapshot.now if snapshot is not None else time()
+        trace: list[dict[str, str | float]] = []
+        banner = []
+        context = []
+        distraction_window = None
+        if snapshot is not None and snapshot.active and snapshot.distraction_is_web and snapshot.current is not None:
+            current = snapshot.current
+            trace = [item for item in snapshot.distraction_trace if item["url"]]
+            title = (current.page_title or current.title)[:240]
+            url = current.url[:420]
+            if not trace or trace[-1]["title"] != title or trace[-1]["url"] != url:
+                trace.append({"app": current.app, "title": title, "url": url, "seconds": 1.0})
+            if snapshot.distraction_since is not None:
+                banner.append(f"当前网页停留 {(now - snapshot.distraction_since) / 60:.1f} 分钟")
+            distraction_window = self.last_distraction_window
+        recent = self.recent_leisure
+        if recent and 0 <= now - recent.last_seen_at < self.settings.browse_guard.post_leisure_window_minutes * 60:
+            app = recent.app.rsplit(".", 1)[0]
+            leisure = f"刚结束 {app}（约 {recent.active_seconds / 60:.0f} 分钟，{(now - recent.last_seen_at) / 60:.0f} 分钟前结束）"
+            banner.append(leisure)
+            context.append(leisure)
+        if renewal_note is not None:
+            banner.insert(0, "上一轮有意继续已到时间")
+            previous = " ".join(renewal_note.split())
+            context.append(f"上一轮有意继续已到期，此前写下：{previous}" if previous else "上一轮有意继续已到期")
+        if self._is_paused(now):
+            context.append("当前处于今日收工状态")
+        if automatic and not self._is_paused(now):
+            context.append("当前仍有未结算工时" if progress > 0 else "当前尚未开始工作区块")
+        if not automatic:
+            context.append("从托盘主动安排一段休息")
+        prompt = BrowsePrompt(trace, " · ".join(context), " · ".join(banner or context), automatic)
+        self.browse_prompt = prompt
+        todos = read_open_todos(self.settings.journal, datetime.fromtimestamp(now), limit=5)
+        renewals = self.browse_renewals if renewal_note is not None else 0
+
+        def generated(question: Question) -> None:
+            if self.browse_prompt is not prompt:
+                return
+            if automatic and self.monitoring:
+                latest = self.latest
+                if (not self._browse_allowed(time()) or latest is None or latest.current is None
+                        or not latest.active or not latest.distraction_is_web
+                        or self.quiz or self.manual or self.ui.modal or self.followup_open):
+                    self._close_browse()
+                    return
+                foreground = self.windows.current_foreground(latest.current.browser)
+                if foreground is not None and foreground.app.casefold() != latest.current.app.casefold():
+                    self._close_browse()
+                    return
+            work = self.last_work_window
+            if work is not None and (not trace or not self.windows.is_valid(work)
+                                     or (distraction_window is not None and work.hwnd == distraction_window.hwnd)):
+                work = None
+            self.browse_open = True
+
+            def complete(action: BrowseAction, minutes: int, answer: str) -> None:
+                self.actions.put(lambda: self._finish_browse(prompt, question, action, minutes, answer,
+                                                             work, distraction_window))
+
+            self.ui.show_browse_guard(question, prompt.banner, todos, self.settings.browse_guard.continue_durations_minutes,
+                                      complete, return_to_work=work is not None)
+
+        def failure(_error: Exception) -> None:
+            if self.browse_prompt is prompt:
+                fallback = LLMClient(self.settings.llm, offline=True)
+                generated(fallback.generate_browse_checkin(prompt.trace, prompt.context, todos, renewals))
+
+        self._background(lambda: self.llm.generate_browse_checkin(prompt.trace, prompt.context, todos, renewals),
+                         generated, failure)
+
+    def _finish_browse(self, prompt: BrowsePrompt, question: Question, action: BrowseAction, minutes: int, answer: str,
+                       work: WindowRef | None, distraction: WindowRef | None) -> None:
+        if self.browse_prompt is not prompt:
+            return
+        self._close_browse()
+        if not self.monitoring:
+            self.stop()
+            return
+        if action == "dismiss":
+            self.browse_renewals = 0
+            return
+        now = time()
+        label = "收尾切换"
+        if action == "continue":
+            duration = min(minutes * 60, self._next_day_boundary(now) - now)
+            until = now + duration
+            self._save_browse_state(replace(self.checkpoint, intentional_until=until, intentional_note=answer))
+            self._dismiss_distraction_quiz()
+            self._clear_followup(close_anchor=True)
+            label = f"有意继续 {minutes} 分钟" if duration == minutes * 60 else f"有意继续至 {datetime.fromtimestamp(until):%H:%M}"
+        if action == "mute":
+            self._save_browse_state(replace(self.checkpoint, browse_muted_until=self._next_day_boundary(now)))
+            label = "今晚免打扰"
+        if action == "finish" and work is not None and self.windows.return_to_work(work, distraction):
+            label = "切回工作"
+        if action != "continue":
+            self.browse_renewals = 0
+        append_browse_note(self.settings.journal, action=label, trace=prompt.trace, context_note=prompt.context,
+                           question=question["question"], answer=answer, when=datetime.fromtimestamp(now))
+        self.next_poll = 0
+        self._tracking_status(self._pause_status_text() if self._is_paused(now) else "正在追踪", now)
+
     def _observe(self, snapshot: Snapshot) -> None:
-        if not self.quiz and not self.ui.modal:
+        self._expire_browse_day(snapshot.now)
+        was_in_leisure = self.leisure_session is not None
+        leisure = self._observe_leisure(snapshot)
+        if leisure:
+            if self.browse_prompt is not None and self.browse_prompt.automatic:
+                self._close_browse()
+            if not was_in_leisure:
+                self._dismiss_distraction_quiz()
+                self._clear_followup(close_anchor=True)
+        self.latest = snapshot
+        if self._is_paused(snapshot.now):
+            self.capture_paused.set()
+            self._tracking_status(self._pause_status_text(), snapshot.now)
+            if not self.ui.modal:
+                self._observe_browse(snapshot, 0.0)
+            return
+        if not self.quiz and not self.ui.modal and not self.followup_open and (not leisure or self.manual):
             snapshot = self._rollover_if_needed(snapshot)
             if snapshot.active and self.deferred_notices:
                 notices, self.deferred_notices = self.deferred_notices, []
@@ -269,8 +680,8 @@ class App:
         progress = max(0, (block.raw_seconds if block else 0) - self.checkpoint.deduction)
         suffix = " · 等待浏览器扩展" if not snapshot.has_web else ""
         if not self.quiz:
-            self.ui.status(f"区块 {progress / 60:.1f} 分钟{suffix}")
-        if self.quiz or self.ui.modal:
+            self._tracking_status(f"区块 {progress / 60:.1f} 分钟{suffix}", snapshot.now)
+        if self.quiz or self.ui.modal or self.followup_open:
             return
         if self.manual:
             self.manual = False
@@ -283,13 +694,23 @@ class App:
                 return
             self._start_block(block, "manual")
             return
+        if self._observe_browse(snapshot, progress) or leisure:
+            return
         triggers = self.settings.triggers
         if snapshot.active and progress >= triggers.focus_seconds:
             self._start_block(build_block(snapshot.work, triggers.focus_seconds + self.checkpoint.deduction), "focus")
             return
+        if self.followup is not None and self._observe_followup(snapshot, block, progress):
+            return
         if not snapshot.recall or not block or progress <= 0:
             return
         trigger, since = snapshot.recall
+        if trigger == "distraction" and self.followup is not None:
+            return
+        if trigger == "distraction" and self.distraction_resume_at > since:
+            since = self.distraction_resume_at
+            if snapshot.now - since < triggers.distraction_seconds:
+                return
         signal_key = f"{trigger}:{since:.3f}"
         if (signal_key == self.checkpoint.last_signal or block.start >= since
                 or snapshot.now - self.checkpoint.last_recall_at < triggers.cooldown):
@@ -297,9 +718,19 @@ class App:
         previous_work = [replace(span, end=min(span.end, since)) for span in snapshot.work if span.start < since]
         evidence = build_block(previous_work)
         chosen = self._frames_for(evidence.start, since, 1)
+        work_app, work_title, work_browser = _last_work_context(previous_work)
         self.ledger.remember_recall(snapshot.now, signal_key)
         self.checkpoint = replace(self.checkpoint, last_recall_at=snapshot.now, last_signal=signal_key)
-        self._start_quiz(Quiz(RECALL_TITLE[trigger], evidence.trace, recall=Recall(trigger, block)), chosen)
+        recall = Recall(
+            trigger,
+            block,
+            work_window=self.last_work_window,
+            distraction_window=self.last_distraction_window if trigger == "distraction" else None,
+            work_app=work_app,
+            work_title=work_title,
+            work_browser=work_browser,
+        )
+        self._start_quiz(Quiz(RECALL_TITLE[trigger], evidence.trace, recall=recall), chosen)
 
     def _frames_for(self, start: float, end: float, count: int) -> tuple[bytes, ...]:
         return tuple(frame for captured_at, frame in self.frames if start <= captured_at <= end)[-count:]
@@ -313,6 +744,50 @@ class App:
     def _pause_status_text(self) -> str:
         return f"今日已收工（{self._resume_label()} 自动恢复）"
 
+    def _add_todo(self) -> None:
+        if not self.settings.journal.enabled:
+            self.ui.notify("记一条待办", "启用 Obsidian 日记后即可记待办。")
+            return
+        text = self.ui.ask("记一条待办", "写入今天的 Obsidian 日记")
+        if not text or not text.strip():
+            return
+        path = append_todo(self.settings.journal, text)
+        message = f"已记入 {path.name}" if path is not None else "未能写入今天的 Obsidian 日记。"
+        self.ui.notify("记一条待办", message)
+
+    def _intentional_menu_text(self, _item=None) -> str:
+        until = self.checkpoint.intentional_until
+        return f"结束有意继续（至 {datetime.fromtimestamp(until):%H:%M}）" if until > time() else "有意放松 / 刷网页..."
+
+    def _toggle_intentional(self) -> None:
+        now = time()
+        until = self.checkpoint.intentional_until
+        if until:
+            self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
+            self.browse_renewals = 0
+            self.distraction_resume_at = min(until, now)
+            if until > now:
+                self.browse_cooldown_until = now + self.settings.browse_guard.cooldown_minutes * 60
+                self._tracking_status(self._pause_status_text() if self._is_paused(now) else "正在追踪", now)
+                self.next_poll = 0
+                return
+        if self.browse_prompt is not None:
+            self.ui.focus_browse_guard()
+            return
+        recent = self.latest if self.latest and now - self.latest.now <= self.settings.poll_seconds * 2 else None
+        self._start_browse(recent, automatic=False)
+
+    def _browse_mute_menu_text(self, _item=None) -> str:
+        return "恢复刷网页守护" if self.checkpoint.browse_muted_until > time() else "刷网页守护：今晚免打扰"
+
+    def _toggle_browse_mute(self) -> None:
+        now = time()
+        muted = self.checkpoint.browse_muted_until > now
+        self._save_browse_state(replace(self.checkpoint, browse_muted_until=0.0 if muted else self._next_day_boundary(now)))
+        if not muted and self.browse_prompt is not None and self.browse_prompt.automatic:
+            self._close_browse()
+        self.next_poll = 0
+
     def _wrap_up_menu_text(self, _item=None) -> str:
         if self._is_paused():
             return "恢复计时（已收工）"
@@ -321,17 +796,17 @@ class App:
         return "今日收工"
 
     def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
+        self._clear_followup(close_anchor=True)
         self.pending_wrap_up = False
         now = time()
-        day = logical_day(now, self.settings.triggers.day_start_hour)
-        resume_at = logical_day_start(day + timedelta(days=1), self.settings.triggers.day_start_hour)
+        resume_at = self._next_day_boundary(now)
         new_anchor = max(self.checkpoint.anchor, now)
         self.ledger.set_pause(self.checkpoint, resume_at, new_anchor)
         self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=resume_at)
         self.latest = None
         self.capture_paused.set()
         self.frames.clear()
-        self.ui.status(self._pause_status_text())
+        self._tracking_status(self._pause_status_text(), now)
         self.ui.refresh_menu()
         resume_text = datetime.fromtimestamp(resume_at).strftime("%m-%d %H:%M")
         summary = f"已进入今日收工，将在 {resume_text} 自动恢复计时（期间可随时在托盘手动恢复）。"
@@ -342,6 +817,7 @@ class App:
         return summary
 
     def _resume_tracking(self, *, automatic: bool = False) -> None:
+        self._clear_followup(close_anchor=True)
         now = time()
         new_anchor = (
             max(self.checkpoint.anchor, self.checkpoint.paused_until)
@@ -360,10 +836,12 @@ class App:
         if automatic:
             log.info("已到达 %s，自动恢复工作计时", self._resume_label())
         else:
-            self.ui.status("区块 0.0 分钟")
+            self._tracking_status("区块 0.0 分钟", now)
             self.ui.notify("恢复计时", "已提前结束收工状态，从现在起重新开始记录专注工时。")
 
     def _toggle_wrap_up(self) -> None:
+        if self.browse_prompt is not None:
+            self._close_browse()
         if self._is_paused():
             self._resume_tracking(automatic=False)
             return
@@ -381,6 +859,8 @@ class App:
             self.ui.focus_quiz_window()
             self.ui.notify("今日收工", "当前结算完成后将自动进入今日收工。")
             return
+        if self.followup_open:
+            self._clear_followup(close_anchor=True)
         self.pending_wrap_up = True
         self.ui.refresh_menu()
         self._manual_settlement(wrap_up=True)
@@ -423,6 +903,7 @@ class App:
             self._poll()
 
     def _start_block(self, block: Block, trigger: str) -> None:
+        self._clear_followup(close_anchor=True)
         frames = self._frames_for(block.start, block.end, 3)
         record_id = self.ledger.save_pending(block, trigger, self.checkpoint)
         self.checkpoint = replace(self.checkpoint, anchor=block.end, deduction=0)
@@ -440,8 +921,11 @@ class App:
             frames,
         )
 
-    def _quiz_hint(self, recall: bool, frame_count: int) -> str:
+    def _quiz_hint(self, recall: bool, frame_count: int, recall_trigger: str = "") -> str:
         skip_reason = self.capture.last_skip if self.capture else ""
+        if recall and recall_trigger == "distraction":
+            source = f"{frame_count} 张截图 + 工作轨迹" if frame_count else "仅工作轨迹"
+            return f"依据：{source} · 点选或写下 2 分钟内能动手的最小一步，提交后自动切回工作窗口"
         if recall:
             source = f"{frame_count} 张截图 + 工作轨迹" if frame_count else "仅工作轨迹"
             return f"依据：{source} · 一两句话接回打断前的思路和下一步即可"
@@ -454,13 +938,16 @@ class App:
         self.quiz = quiz
         self.capture_paused.set()
         self.frames.clear()
+        recall_trigger = quiz.recall.trigger if quiz.recall else ""
 
         def generated(questions):
+            if self.quiz is not quiz:
+                return
             quiz.questions = questions
             if quiz.record_id is not None:
                 self.ledger.save_questions(quiz.record_id, questions)
             used_frames = len(frames) if frames and self.llm.images_allowed else 0
-            self._show_quiz(quiz, hint or self._quiz_hint(quiz.recall is not None, used_frames))
+            self._show_quiz(quiz, hint or self._quiz_hint(quiz.recall is not None, used_frames, recall_trigger))
 
         if quiz.answers:
             self._grade(quiz)
@@ -471,36 +958,89 @@ class App:
         self.ui.status("正在生成验收题…")
         if quiz.show_loading or self.ui.quiz_window_visible():
             self.ui.show_busy(quiz.title, "正在根据最近工作记录生成验收题，请稍候…")
-        self._background(lambda: self.llm.generate(quiz.trace, frames, quiz.recall is not None), generated, self._llm_failed)
+        self._background(
+            lambda: self.llm.generate(quiz.trace, frames, quiz.recall is not None, recall_trigger=recall_trigger),
+            generated,
+            lambda error: self._llm_failed(error) if self.quiz is quiz else None,
+        )
+
+    def _dismiss_distraction_quiz(self) -> None:
+        quiz = self.quiz
+        if quiz and quiz.recall and quiz.recall.trigger == "distraction" and not quiz.answers:
+            self._finish_quiz()
 
     def _show_quiz(self, quiz: Quiz, hint: str) -> None:
         def answered(answers):
             self.actions.put(lambda: self._answered(quiz, answers))
 
-        self.ui.quiz(quiz.title, quiz.questions, answered, hint)
+        is_distraction = bool(quiz.recall and quiz.recall.trigger == "distraction")
+        submit_label = "提交并切回工作" if is_distraction else "提交答案"
+        self.ui.quiz(quiz.title, quiz.questions, answered, hint, submit_label=submit_label)
+
+    def _start_distraction_followup(self, quiz: Quiz, step_text: str, *, is_user_step: bool) -> None:
+        if not self.monitoring or not quiz.recall:
+            return
+        self.followup = DistractionFollowup(
+            next_step=step_text,
+            is_user_step=is_user_step,
+            work_app=quiz.recall.work_app,
+            work_title=quiz.recall.work_title,
+            work_browser=quiz.recall.work_browser,
+            work_window=quiz.recall.work_window,
+            distraction_window=quiz.recall.distraction_window or self.last_distraction_window,
+            last_observed_at=time(),
+        )
 
     def _answered(self, quiz: Quiz, answers: list[str] | None) -> None:
+        if self.quiz is not quiz:
+            return
+        is_distraction = bool(quiz.recall and quiz.recall.trigger == "distraction")
         if answers is None:
+            if is_distraction:
+                self._start_distraction_followup(quiz, _fallback_topic(quiz.trace), is_user_step=False)
             self._book(quiz)
             return
         quiz.answers = answers
         if quiz.record_id is not None:
             self.ledger.save_answers(quiz.record_id, answers)
+        if is_distraction and quiz.recall is not None:
+            step_text = answers[0].strip()
+            self.windows.return_to_work(
+                quiz.recall.work_window,
+                quiz.recall.distraction_window or self.last_distraction_window,
+                fallback_app=quiz.recall.work_app,
+                fallback_title=quiz.recall.work_title,
+                fallback_browser=quiz.recall.work_browser,
+            )
+            self.ui.close_quiz_window()
+            on_close = (None if self.monitoring else self.stop)
+            self.ui.show_anchor_bar(
+                step_text,
+                self.settings.triggers.warmup_seconds,
+                status="后台评阅中…",
+                on_close=on_close,
+            )
+            self._start_distraction_followup(quiz, step_text, is_user_step=True)
+            quiz.silent_grading = True
         self._grade(quiz)
 
     def _grade(self, quiz: Quiz) -> None:
+        recall_trigger = quiz.recall.trigger if quiz.recall else ""
         self.ui.status("正在评阅作答…")
-        self.ui.show_busy(quiz.title, "正在评阅你的作答，请稍候…")
+        if not quiz.silent_grading:
+            self.ui.show_busy(quiz.title, "正在评阅你的作答，请稍候…")
         self._background(
             lambda: self.llm.grade(quiz.questions, quiz.answers, self.settings.scoring,
-                                   trace=quiz.trace, recall=quiz.recall is not None),
+                                   trace=quiz.trace, recall=quiz.recall is not None,
+                                   recall_trigger=recall_trigger),
             lambda grade: self._book(quiz, grade),
             self._llm_failed,
         )
 
     def _book(self, quiz: Quiz, grade: Grade | None = None) -> None:
         scoring = self.settings.scoring
-        show_card = self.monitoring and grade is not None and self.ui.quiz_window_visible()
+        show_card = (self.monitoring and grade is not None
+                     and not quiz.silent_grading and self.ui.quiz_window_visible())
         result_title = ""
         result_message = ""
         status_label = ""
@@ -513,14 +1053,23 @@ class App:
             block_start = block_start or block.start
             block_end = block_end or block.end
             block_raw = block_raw or block.raw_seconds
+            current_deduction = self.checkpoint.deduction if self.checkpoint else 0.0
             deduction = (0.0 if grade and grade.score >= scoring.pass_score
-                         else recall_penalty(max(0, block.raw_seconds - self.checkpoint.deduction), self.settings.triggers))
-            self.ledger.record_recall(block, self.checkpoint, quiz.recall.trigger, deduction, quiz.questions, quiz.answers, grade)
-            self.checkpoint = replace(self.checkpoint, deduction=self.checkpoint.deduction + deduction)
+                         else recall_penalty(max(0, block.raw_seconds - current_deduction), self.settings.triggers))
+            if self.checkpoint is not None:
+                self.ledger.record_recall(block, self.checkpoint, quiz.recall.trigger, deduction, quiz.questions, quiz.answers, grade)
+                self.checkpoint = replace(self.checkpoint, deduction=self.checkpoint.deduction + deduction)
             status_label = RESULT.get(grade.level, "") if grade else "已跳过"
             score = f"得分 {grade.score:g}。{grade.comment}" if grade else "已跳过。"
             result_title = "拉回验收"
             result_message = f"{score}\n本区块扣减 {deduction / 60:.2f} 分钟。"
+            if quiz.silent_grading and grade is not None:
+                anchor_note = (
+                    f"已评阅 · {grade.score:g} 分（无扣减）"
+                    if deduction <= 0 else
+                    f"已评阅 · {grade.score:g} 分（扣减 {deduction / 60:.1f} 分钟）"
+                )
+                self.ui.update_anchor_status(anchor_note, highlight=(deduction > 0))
         if quiz.record_id is not None:
             status, ratio = scoring.result(grade.score) if grade else ("skipped", scoring.skip_ratio)
             minutes, cents = self.ledger.settle(quiz.record_id, status, ratio, grade)
@@ -554,7 +1103,8 @@ class App:
             result_message = f"{result_message}\n{wrap_summary}" if result_message else wrap_summary
         if result_title:
             self.ui.notify(result_title, result_message.replace("\n", " "))
-        self._finish_quiz(keep_window=show_card)
+        keep_running = not self.monitoring and quiz.silent_grading and self.ui.anchor_bar_visible()
+        self._finish_quiz(keep_window=show_card, keep_running=keep_running)
         if show_card and result_title:
             self.ui.show_result(result_title, result_message)
 
@@ -563,7 +1113,10 @@ class App:
         message = str(error) if isinstance(error, LLMError) else "Kimi 请求未完成"
         if quiz.recall:
             log.warning("拉回提问请求失败，已跳过本次拉回且不扣分 | %s", message)
-            self._finish_quiz(error=True)
+            if quiz.silent_grading:
+                self.ui.update_anchor_status("后台评阅未完成，本次不扣减")
+            keep_running = not self.monitoring and quiz.silent_grading and self.ui.anchor_bar_visible()
+            self._finish_quiz(error=True, keep_running=keep_running)
             return
         ratio = self.settings.scoring.fallback_ratio
         credited, cents = self.ledger.settle(
@@ -579,7 +1132,7 @@ class App:
         self.ui.notify("验收异常，已自动保底入账", notice)
         self._finish_quiz(error=True)
 
-    def _finish_quiz(self, *, error: bool = False, keep_window: bool = False) -> None:
+    def _finish_quiz(self, *, error: bool = False, keep_window: bool = False, keep_running: bool = False) -> None:
         self.quiz = None
         self.next_capture = 0.0
         if self._is_paused():
@@ -588,7 +1141,7 @@ class App:
             self.capture_paused.clear()
         if not keep_window:
             self.ui.close_quiz_window()
-        if not self.monitoring:
+        if not self.monitoring and not keep_running:
             self.exit_code = int(error)
             self.stop()
 
@@ -658,6 +1211,27 @@ class App:
             hint,
         )
 
+    def demo_distraction(self) -> None:
+        end = time()
+        block = build_block([Span(end - 720, end, Context("Code.exe", "ledger.py — SQLite 兑换金额 SUM 汇总", "work"))])
+        recall = Recall("distraction", block, work_app="Code.exe", work_title="ledger.py")
+        self._start_quiz(
+            Quiz(RECALL_TITLE["distraction"], block.trace, recall=recall, show_loading=True),
+            (demo_frame(self.settings.capture),),
+        )
+
+    def demo_browse(self) -> None:
+        now = time()
+        ended = now - 8 * 60
+        self.recent_leisure = LeisureSession("VALORANT.exe", ended - 65 * 60, 65 * 60, ended, ended)
+        page = Context("chrome.exe", "手柄体验测评", "distraction", "chrome", "手柄体验测评",
+                       "https://www.bilibili.com/video/demo")
+        trace = [
+            {"app": page.app, "title": "周末怎么安排短途徒步", "url": "https://www.zhihu.com/question/demo", "seconds": 45},
+            {"app": page.app, "title": page.page_title, "url": page.url, "seconds": 165},
+        ]
+        self._start_browse(Snapshot(now, [], page, True, False, True, None, trace, now - 210, True))
+
 
 def fallback(ledger: Ledger, settings: Settings, record_id: int) -> str:
     credited, cents = ledger.settle(record_id, "fallback", settings.scoring.fallback_ratio)
@@ -700,7 +1274,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Windows 工作记账与注意力验收助手")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="配置文件路径")
     parser.add_argument("--test-ledger", action="store_true", help="对独立联调账本执行账本命令")
-    parser.add_argument("--offline", action="store_true", help="--test-quiz 使用本地样例出题和判分")
+    parser.add_argument("--offline", action="store_true", help="联调时使用本地提问与判分")
     parser.add_argument("--note", default="", help="兑换或补扣说明")
     command = parser.add_mutually_exclusive_group()
     command.add_argument("--stats", nargs="?", const="all", choices=("all", "today", "week", "balance"))
@@ -712,17 +1286,21 @@ def main() -> int:
     command.add_argument("--retry", metavar="编号", type=int)
     command.add_argument("--fallback", metavar="编号", type=int)
     command.add_argument("--test-quiz", action="store_true")
+    command.add_argument("--test-distraction", action="store_true", help="联调娱乐停留破冰提问与悬浮启动条")
+    command.add_argument("--test-browse", action="store_true", help="联调刷网页意图弹窗")
     args = parser.parse_args()
-    if args.offline and not args.test_quiz:
-        parser.error("--offline 仅与 --test-quiz 一起使用")
-    if args.test_ledger and not any((args.test_quiz, args.stats, args.bonus, args.redeem, args.deduct, args.redemptions,
-                                     args.pending, args.retry is not None, args.fallback is not None)):
+    demo = args.test_quiz or args.test_distraction or args.test_browse
+    if args.offline and not demo:
+        parser.error("--offline 仅与 --test-quiz、--test-distraction 或 --test-browse 一起使用")
+    if args.test_ledger and not any((demo, args.stats, args.bonus, args.redeem,
+                                     args.deduct, args.redemptions, args.pending, args.retry is not None,
+                                     args.fallback is not None)):
         parser.error("--test-ledger 需要搭配账本命令")
     setup_logging()
     try:
         settings = load_config(args.config.resolve())
         database = settings.database
-        if args.test_quiz or args.test_ledger:
+        if demo or args.test_ledger:
             database = database.with_name(f"{database.stem}.test{database.suffix}")
         ledger = Ledger(database, settings.reward_per_hour)
         try:
@@ -750,11 +1328,19 @@ def main() -> int:
             if args.fallback is not None:
                 print(fallback(ledger, settings, args.fallback))
                 return 0
-            if args.test_quiz or args.retry is not None:
+            if demo or args.retry is not None:
                 if args.retry is not None:
                     ledger.pending(args.retry)
                 app = App(settings, ledger, monitoring=False, offline=args.offline)
-                app.actions.put(app.demo if args.test_quiz else lambda: app.retry(args.retry))
+                if args.test_browse:
+                    app.actions.put(app.demo_browse)
+                    return app.run()
+                if args.test_distraction:
+                    app.actions.put(app.demo_distraction)
+                elif args.test_quiz:
+                    app.actions.put(app.demo)
+                else:
+                    app.actions.put(lambda: app.retry(args.retry))
                 return app.run()
             setup_logging(database.parent / "work-ledger.log")
             return run_monitor(settings, ledger)
