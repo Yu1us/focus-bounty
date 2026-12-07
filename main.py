@@ -23,12 +23,13 @@ from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import DEFAULT_CONFIG, Settings, load_config
 from focus import Block, build_block, logical_day, logical_day_start, recall_penalty, split_by_day
 from hotkey import HotkeyListener
-from journal import FocusState, TodoItem, append_browse_note, append_todo, read_focus_state
+from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, read_focus_state,
+                     toggle_focus_step, toggle_focus_step_waiting)
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
 from llm_client import FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
-from ui_popup import BrowseAction, Desktop
+from ui_popup import FOCUS_WRITE_ERROR, BrowseAction, Desktop
 from window_control import WindowController, WindowRef
 
 
@@ -88,12 +89,16 @@ def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
     return ctx.app, ctx.title, ctx.browser
 
 
-def _focus_context(item: TodoItem | None) -> FocusContext | None:
+def _focus_context(state: FocusState, filler: TodoItem | None = None) -> FocusContext | None:
+    item = state.current
     if item is None:
         return None
-    remaining = [step.text for step in item.steps if not step.done]
-    return dict(title=item.title, necessity=item.necessity, next_step=remaining[0] if remaining else "",
-                remaining_steps=remaining)
+    actionable = [step.text for step in item.actionable_steps]
+    return dict(title=item.title, necessity=item.necessity, next_step=actionable[0] if actionable else "",
+                remaining_steps=[step.text for step in item.steps if not step.done],
+                waiting_steps=[step.text for step in item.waiting_steps], actionable_steps=actionable,
+                lightweight_todos=[todo.title for todo in state.lightweight_todos],
+                active_filler=filler.title if filler is not None else "")
 
 
 def _fallback_topic(trace: list[dict[str, str | float]], focus: TodoItem | None = None) -> str:
@@ -142,6 +147,10 @@ class App:
         self.ui.activate_window = self.windows.activate
         self.checkpoint = ledger.checkpoint() if monitoring else None
         self.actions: Queue[Callable[[], None]] = Queue()
+        self.ui.on_anchor_closed = lambda: self.actions.put(self._sync_gap_anchor)
+        self.active_filler: TodoItem | None = None
+        self._filler_title_count = 0
+        self._gap_day = datetime.fromtimestamp(time()).date()
         self.capture_paused = Event()
         if self._is_paused():
             self.capture_paused.set()
@@ -198,6 +207,7 @@ class App:
                 ("账本变动记录", self._show_redemptions),
             ]
             menu_items = [
+                (self._settle_menu_text, self._settle_now),
                 (self._wrap_up_menu_text, self._toggle_wrap_up),
                 ("记一条待办...", self._add_todo),
                 (self._intentional_menu_text, self._toggle_intentional),
@@ -255,6 +265,8 @@ class App:
             return
         if self.monitoring:
             now = time()
+            if self._gap_day != datetime.fromtimestamp(now).date():
+                self._sync_gap_anchor()
             self._expire_browse_day(now)
             if 0 < self.checkpoint.paused_until <= now:
                 self._resume_tracking(automatic=True)
@@ -273,6 +285,7 @@ class App:
         guard_only = self._is_paused()
         self.polling = True
         self.next_poll = monotonic() + self.settings.poll_seconds
+        self._sync_gap_anchor()
 
         def read():
             snapshot = self.tracker.poll(checkpoint.anchor, guard_only=guard_only)
@@ -612,9 +625,14 @@ class App:
         self.browse_prompt = prompt
         state = read_focus_state(self.settings.journal, datetime.fromtimestamp(now))
         focus = state.current
-        focus_context = _focus_context(focus)
+        filler = self._filler_for(state)
+        focus_context = _focus_context(state, filler)
         todos = [f"🎯 {focus.summary}"] if focus is not None else []
-        todos.extend(item.title for item in state.open_todos if item != focus)
+        light = filler or (next(iter(state.lightweight_todos), None) if focus and focus.waiting_steps else None)
+        if light is not None:
+            prefix = "填缝中" if filler is not None else "可填缝"
+            todos.append(f"{prefix}：{light.title}")
+        todos.extend(item.title for item in state.open_todos if item != focus and item != light)
         todos = todos[:5]
         renewals = self.browse_renewals if renewal_note is not None else 0
 
@@ -801,17 +819,91 @@ class App:
         if not self.quit and not self.ui.modal:
             self.actions.put(self._toggle_panel)
 
+    def _filler_for(self, state: FocusState) -> TodoItem | None:
+        active = self.active_filler
+        if active is None or state.when.date() != self._gap_day or state.current is None:
+            return None
+        matches = [item for item in state.items if item.title == active.title]
+        if len(matches) != self._filler_title_count:
+            return None
+        item = next((item for item in matches if item.line_index == active.line_index),
+                    matches[0] if len(matches) == 1 else None)
+        return item if item in state.lightweight_todos else None
+
+    def _sync_gap_anchor(self, state: FocusState | None = None, pick: TodoItem | None = None,
+                         wake: bool = False) -> TodoItem | None:
+        now = time()
+        today = datetime.fromtimestamp(now)
+        if today.date() != self._gap_day:
+            self._gap_day = today.date()
+            self.active_filler = None
+            self.ui.close_gap_anchor()
+        journal = self.settings.journal
+        if state is None or state.when.date() != today.date():
+            state = read_focus_state(journal, today)
+            pick = None
+        focus = state.current
+        filler = self._filler_for(state)
+        if focus is not None and pick is not None and pick in state.lightweight_todos:
+            filler = None if pick == filler else pick
+            self._filler_title_count = sum(item.title == pick.title for item in state.items)
+            wake = True
+        self.active_filler = filler
+        waiting = focus.waiting_steps if focus is not None else ()
+        if not self.monitoring or self._is_paused(now) or focus is None or not (waiting or filler):
+            self.ui.close_gap_anchor()
+            return filler
+
+        def edit_note(edit: Callable[[], Path | None]) -> None:
+            if datetime.fromtimestamp(time()).date() == state.when.date() and not self._is_paused():
+                if edit() is None:
+                    self.ui.notify("焦点", FOCUS_WRITE_ERROR)
+            self._sync_gap_anchor()
+
+        def finish_filler(complete: bool) -> None:
+            if self.active_filler != filler:
+                return
+            if complete:
+                edit_note(lambda: complete_todo(journal, filler.line_index, state.when, expected=filler))
+                return
+            self.active_filler = None
+            self._sync_gap_anchor()
+
+        def open_panel() -> None:
+            if self.ui._panel_window is None:
+                self._toggle_panel()
+
+        actions = []
+        light = next(iter(state.lightweight_todos), None)
+        cue = f"可填缝：{light.title}" if light is not None else "等待推进中 · 可在面板加子步或挑一条 #轻 小事"
+        step = focus.next_step
+        if step is not None:
+            cue = f"此刻可做：{step.text}"
+        if filler is not None:
+            cue = f"填缝中：{filler.title}"
+            actions.extend((("完成填缝", lambda: finish_filler(True)), ("回主线", lambda: finish_filler(False))))
+        if waiting:
+            index = focus.steps.index(waiting[0])
+            for text, edit in (("结束等待", toggle_focus_step_waiting), ("完成等待", toggle_focus_step)):
+                actions.append((text, lambda edit=edit: edit_note(lambda: edit(journal, index, state.when, expected=focus))))
+        actions.append(("面板", open_panel))
+        self.ui.update_gap_anchor(focus.title, tuple(step.text for step in waiting), cue,
+                                  [(text, lambda run=run: self.actions.put(run)) for text, run in actions], wake=wake)
+        return filler
+
     def _toggle_panel(self) -> None:
         journal = self.settings.journal
         self.ui.toggle_panel(
-            ((self._wrap_up_menu_text, self._toggle_wrap_up),
+            ((self._settle_menu_text, self._settle_now),
              (self._intentional_menu_text, self._toggle_intentional),
              (self._browse_mute_menu_text, self._toggle_browse_mute),
              ("兑换奖励", self._redeem), ("日常奖励加分", self._bonus), ("PC 外超刷补扣", self._deduct)),
-            (("查看统计", self._show_stats), ("账本变动记录", self._show_redemptions), ("退出", self.stop)),
+            ((self._wrap_up_menu_text, self._toggle_wrap_up),
+             ("查看统计", self._show_stats), ("账本变动记录", self._show_redemptions), ("退出", self.stop)),
             summary=self._panel_summary, unit=self.settings.reward_unit, enqueue=self.actions.put,
             todo=self._record_todo if journal.enabled else None, activate=self.windows.activate,
             focus_settings=journal if journal.enabled else None, analyze_focus=self._analyze_focus,
+            sync_focus=self._sync_gap_anchor,
         )
 
     def _show_stats(self) -> None:
@@ -834,6 +926,8 @@ class App:
         path = append_todo(self.settings.journal, text)
         message = f"已记入 {path.name}" if path is not None else "未能写入今天的 Obsidian 日记。"
         self.ui.notify("记一条待办", message)
+        if path is not None:
+            self._sync_gap_anchor()
         return path is not None
 
     def _analyze_focus(self, state: FocusState, complete: Callable[[FocusAnalysis | str], None]) -> None:
@@ -883,6 +977,21 @@ class App:
             self._close_browse()
         self.next_poll = 0
 
+    def _settle_menu_text(self, _item=None) -> str:
+        if self._is_paused():
+            return "立即结算（已收工）"
+        return "立即结算"
+
+    def _settle_now(self) -> None:
+        if self._is_paused():
+            self._manual_settlement(wrap_up=False)
+            return
+        if self.browse_prompt is not None:
+            self._close_browse()
+        if self.followup_open:
+            self._clear_followup(close_anchor=True)
+        self._manual_settlement(wrap_up=False)
+
     def _wrap_up_menu_text(self, _item=None) -> str:
         if self._is_paused():
             return "恢复计时（已收工）"
@@ -891,6 +1000,7 @@ class App:
         return "今日收工"
 
     def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
+        self.ui.close_gap_anchor()
         self._clear_followup(close_anchor=True)
         self.pending_wrap_up = False
         now = time()
@@ -921,6 +1031,7 @@ class App:
         )
         self.ledger.clear_pause(self.checkpoint, new_anchor)
         self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=0.0)
+        self._sync_gap_anchor()
         self.latest = None
         self.frames.clear()
         if not self.quiz:
@@ -1034,7 +1145,7 @@ class App:
         self.capture_paused.set()
         self.frames.clear()
         quiz.focus = read_focus_state(self.settings.journal, datetime.fromtimestamp(quiz.ended_at or time()))
-        focus = _focus_context(quiz.focus.current)
+        focus = _focus_context(quiz.focus, self._filler_for(quiz.focus))
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
 
         def generated(questions):
@@ -1078,9 +1189,22 @@ class App:
                      focus_summary=focus.summary if focus is not None else "")
 
     def _recall_anchor(self, step_text: str, *, is_user_step: bool) -> str:
-        focus = read_focus_state(self.settings.journal, datetime.fromtimestamp(time())).current
+        state = read_focus_state(self.settings.journal, datetime.fromtimestamp(time()))
+        focus = state.current
         if focus is None:
             return step_text
+        waiting = focus.waiting_steps
+        filler = self._filler_for(state)
+        if waiting or filler is not None:
+            light = filler or next(iter(state.lightweight_todos), None)
+            cue = f"{'填缝中' if filler is not None else '可填缝'}：{light.title}" if light is not None else "核对主线进度"
+            step = focus.next_step
+            if step is not None:
+                cue = f"此刻可做：{step.text}"
+            anchor = f"🎯 {focus.title} · {cue}"
+            if is_user_step and step_text and not any(step.text in step_text for step in waiting):
+                return f"{anchor} · 起步：{step_text}" if step_text != focus.anchor else anchor
+            return anchor
         anchor = focus.anchor
         return f"{anchor} · 起步：{step_text}" if is_user_step and step_text != anchor else anchor
 
@@ -1134,7 +1258,7 @@ class App:
 
     def _grade(self, quiz: Quiz) -> None:
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
-        focus = _focus_context(quiz.focus.current if quiz.focus else None)
+        focus = _focus_context(quiz.focus, self._filler_for(quiz.focus)) if quiz.focus else None
         self.ui.status("正在评阅作答…")
         if not quiz.silent_grading:
             self.ui.show_busy(quiz.title, "正在评阅你的作答，请稍候…")
@@ -1209,9 +1333,12 @@ class App:
             )
             if note_path is not None and result_message:
                 result_message += f"\n已记入日记：{note_path.name}"
-        if self.monitoring and self.pending_wrap_up and quiz.record_id is not None and not quiz.title.startswith("补测"):
-            wrap_summary = self._enter_wrap_up(notify=False)
-            result_message = f"{result_message}\n{wrap_summary}" if result_message else wrap_summary
+        if self.monitoring and quiz.record_id is not None and not quiz.title.startswith("补测"):
+            if self.pending_wrap_up:
+                wrap_summary = self._enter_wrap_up(notify=False)
+                result_message = f"{result_message}\n{wrap_summary}" if result_message else wrap_summary
+            elif not self._is_paused():
+                self._tracking_status("区块 0.0 分钟")
         if result_title:
             self.ui.notify(result_title, result_message.replace("\n", " "))
         keep_running = not self.monitoring and quiz.silent_grading and self.ui.anchor_bar_visible()
@@ -1219,7 +1346,7 @@ class App:
         if show_card and result_title:
             if quiz.recall is None and focus is not None:
                 self.ui.show_result(result_title, result_message, focus=quiz.focus, grade=grade,
-                                    focus_settings=self.settings.journal)
+                                    focus_settings=self.settings.journal, focus_changed=self._sync_gap_anchor)
                 return
             self.ui.show_result(result_title, result_message)
 
@@ -1241,9 +1368,12 @@ class App:
             f"#{quiz.record_id} {message}，已按 {ratio:.0%} 自动保底入账 "
             f"{credited / 60:.2f} 分钟，奖励 {amount_text(cents)} {self.settings.reward_unit}。"
         )
-        if self.monitoring and self.pending_wrap_up and not (quiz and quiz.title.startswith("补测")):
-            wrap_summary = self._enter_wrap_up(notify=False)
-            notice = f"{notice} {wrap_summary}"
+        if self.monitoring and not (quiz and quiz.title.startswith("补测")):
+            if self.pending_wrap_up:
+                wrap_summary = self._enter_wrap_up(notify=False)
+                notice = f"{notice} {wrap_summary}"
+            elif not self._is_paused():
+                self._tracking_status("区块 0.0 分钟")
         self.ui.notify("验收异常，已自动保底入账", notice)
         self._finish_quiz(error=True)
 

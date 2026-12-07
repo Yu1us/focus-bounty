@@ -1,9 +1,10 @@
 from contextlib import closing
-from ctypes import WinDLL, byref, wintypes as w
+from ctypes import WinDLL, byref, c_void_p, wintypes as w
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -11,6 +12,10 @@ from time import time
 import tkinter as tk
 from tkinter import ttk
 import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import pystray
 
 from aw_tracker import Context, Snapshot, Span
 from config import JournalSettings, PanelSettings, ROOT, load_config, parse_hotkey
@@ -21,7 +26,7 @@ from ledger import Ledger
 from llm_client import FocusAnalysis, Grade
 from main import App, Quiz, Recall
 from screen_capture import native
-from ui_popup import PANEL_GREEN
+from ui_popup import PANEL_GREEN, WS_EX_NOACTIVATE, WS_EX_TOPMOST
 
 
 EXAMPLE = ROOT / "config.example.json"
@@ -75,7 +80,64 @@ class PanelConfigTests(unittest.TestCase):
                 parse_hotkey(shortcut)
 
 
+GENERIC_ALL = 0x10000000
+_HIDDEN_DESKTOP = None
+
+
+class _HiddenDesktop:
+    def __init__(self):
+        self.handle = None
+        if os.name != "nt":
+            return
+        try:
+            native(WinDLL("imm32"), "ImmDisableIME", w.BOOL, w.DWORD)(0xFFFFFFFF)
+        except OSError:
+            pass
+        user = WinDLL("user32", use_last_error=True)
+        create_desktop = native(user, "CreateDesktopW", w.HANDLE, w.LPCWSTR, w.LPCWSTR, c_void_p,
+                                w.DWORD, w.DWORD, c_void_p)
+        self._set_desktop = native(user, "SetThreadDesktop", w.BOOL, w.HANDLE)
+        close_desktop = native(user, "CloseDesktop", w.BOOL, w.HANDLE)
+        handle = create_desktop(f"work-ledger-test-{os.getpid()}-{uuid4().hex[:8]}", None, None, 0,
+                                GENERIC_ALL, None)
+        if not handle:
+            return
+        if not self._set_desktop(handle):
+            close_desktop(handle)
+            return
+        self.handle = handle
+
+    def attach_current_thread(self):
+        if self.handle:
+            self._set_desktop(self.handle)
+
+
+def _ensure_hidden_desktop() -> _HiddenDesktop:
+    global _HIDDEN_DESKTOP
+    if _HIDDEN_DESKTOP is None:
+        _HIDDEN_DESKTOP = _HiddenDesktop()
+    return _HIDDEN_DESKTOP
+
+
 class PanelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        desktop = _ensure_hidden_desktop()
+        if desktop.handle:
+            orig_tray_run = pystray.Icon.run
+            orig_hotkey_run = HotkeyListener.run
+
+            def tray_run(icon, *args, **kwargs):
+                desktop.attach_current_thread()
+                return orig_tray_run(icon, *args, **kwargs)
+
+            def hotkey_run(listener):
+                desktop.attach_current_thread()
+                return orig_hotkey_run(listener)
+
+            cls.enterClassContext(patch.object(pystray.Icon, "run", tray_run))
+            cls.enterClassContext(patch.object(HotkeyListener, "run", hotkey_run))
+
     def setUp(self):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         settings = load_config(EXAMPLE)
@@ -527,9 +589,184 @@ class PanelTests(unittest.TestCase):
         self.assertIs(self.ui._panel_window, window)
         self.assertEqual(entry.get(), "稍后重试")
 
+    def test_panel_adds_waiting_substeps_and_keeps_keyboard_focus(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 核对日志\n", encoding="utf-8")
+        self.open_panel()
+        self.assertIsNone(self.ui._gap_window)
+        entry = self.widget(ttk.Entry)
+        entry.insert(0, "等 CI #等待 #等待")
+        entry.event_generate("<Control-Return>")
+        self.ui.root.update()
+        self.assertEqual(entry.get(), "")
+        self.assertIs(self.ui.root.focus_get(), entry)
+        self.widget(tk.Label, "此刻可做：核对日志")
+        waiting = self.widget(tk.Button, "⏳  等 CI")
+        self.assertIn("- [ ] 等 CI #等待\n", note.read_text(encoding="utf-8"))
+        anchor = self.ui._gap_window
+        get_style = native(WinDLL("user32"), "GetWindowLongW", w.LONG, w.HWND, w.INT)
+        flags = WS_EX_NOACTIVATE | WS_EX_TOPMOST
+        self.assertEqual(get_style(int(anchor.frame(), 0), -20) & flags, flags)
+        self.widget(tk.Label, "🎯 修复回放", window=anchor)
+        self.widget(tk.Label, "等待：等 CI", window=anchor)
+
+        ready = self.widget(tk.Button, "□  核对日志")
+        self.widget(tk.Button, "等", window=ready.master).invoke()
+        self.widget(tk.Label, "主线等待推进中")
+        self.assertIsNone(read_focus_state(settings).current.next_step)
+        ready = self.widget(tk.Button, "⏳  核对日志")
+        self.widget(tk.Button, "恢复", window=ready.master).invoke()
+        self.widget(tk.Button, "⏳  等 CI").invoke()
+        self.widget(tk.Button, "✓  等 CI")
+        self.assertIsNone(self.ui._gap_window)
+        self.assertIn("- [x] 等 CI\n", note.read_text(encoding="utf-8"))
+        for index in range(3):
+            entry.insert(0, f"补充子步 {index}")
+            self.widget(tk.Button, "加子步").invoke()
+        self.widget(tk.Button, "□  补充子步 2")
+        self.widget(tk.Button, "上一组子步").invoke()
+        self.widget(tk.Button, "□  核对日志")
+
+    def test_panel_marks_lightweight_todos_and_selects_or_completes_a_filler(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n- [ ] 回团队邮件\n", encoding="utf-8")
+        window = self.open_panel()
+        self.widget(tk.Label, "待办末尾加 #轻")
+        for label in ("标为轻", "取消轻", "标为轻"):
+            self.run_dialog(self.widget(tk.Button, "切换").invoke,
+                            lambda modal: self.widget(tk.Button, label, window=modal).invoke(), parent=window)
+        self.assertEqual(read_focus_state(settings).lightweight_todos[0].title, "回团队邮件")
+        entry = self.widget(ttk.Entry)
+        entry.insert(0, "检查日程 #轻")
+        entry.event_generate("<Return>")
+        self.assertIsNone(self.ui._panel_window)
+        self.open_panel()
+        self.widget(tk.Button, "回团队邮件").invoke()
+        self.widget(tk.Button, "填缝中：回团队邮件")
+        self.widget(tk.Label, "填缝中：回团队邮件", window=self.ui._gap_window)
+        self.widget(tk.Button, "填缝中：回团队邮件").invoke()
+        self.assertIsNone(self.app.active_filler)
+        self.assertIsNone(self.ui._gap_window)
+        self.widget(tk.Button, "检查日程").invoke()
+        row = self.widget(tk.Button, "填缝中：检查日程").master
+        self.widget(tk.Button, "✓", window=row).invoke()
+        self.assertIsNone(self.ui._gap_window)
+        self.assertIn("- [x] 检查日程 #轻", note.read_text(encoding="utf-8"))
+        self.assertEqual(read_focus_state(settings).current.title, "修复回放")
+
+    def test_gap_bar_buttons_update_the_note_and_ignore_a_stale_step(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        source = ("## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 等构建 #等待\n  - [ ] 等单测 #等待\n"
+                  "- [ ] 回团队邮件 #轻\n")
+        note.write_text(source, encoding="utf-8")
+        self.app._sync_gap_anchor()
+        self.widget(tk.Label, "可填缝：回团队邮件", window=self.ui._gap_window)
+        self.widget(tk.Button, "面板", window=self.ui._gap_window).invoke()
+        self.assertIsNone(self.ui._panel_window)
+        self.run_action()
+        self.widget(tk.Button, "回团队邮件").invoke()
+        self.widget(tk.Button, "回主线", window=self.ui._gap_window).invoke()
+        self.run_action()
+        self.assertIsNone(self.app.active_filler)
+        self.assertEqual(note.read_text(encoding="utf-8"), source)
+        self.ui.close_panel()
+        self.open_panel()
+        self.widget(tk.Button, "回团队邮件").invoke()
+        self.widget(tk.Button, "完成填缝", window=self.ui._gap_window).invoke()
+        self.run_action()
+        self.ui.close_panel()
+        self.assertIsNone(self.app.active_filler)
+
+        moved = "# 外部插入行\n" + source.replace("[ ] 回团队邮件", "[x] 回团队邮件")
+        note.write_text(moved, encoding="utf-8")
+        self.widget(tk.Button, "结束等待", window=self.ui._gap_window).invoke()
+        self.run_action()
+        self.assertEqual(note.read_text(encoding="utf-8"), moved)
+        self.widget(tk.Button, "结束等待", window=self.ui._gap_window).invoke()
+        self.run_action()
+        self.widget(tk.Label, "此刻可做：等构建", window=self.ui._gap_window)
+        self.widget(tk.Button, "完成等待", window=self.ui._gap_window).invoke()
+        self.run_action()
+        self.assertIsNone(self.ui._gap_window)
+        self.assertEqual(note.read_text(encoding="utf-8"), moved.replace("等构建 #等待", "等构建").replace(
+            "[ ] 等单测 #等待", "[x] 等单测"))
+        self.assertEqual(read_focus_state(settings).current.title, "修复回放")
+
+    def test_gap_bar_snooze_drag_and_warmup_restore(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 等构建 #等待\n  - [ ] 核对日志\n"
+        note.write_text(source, encoding="utf-8")
+        self.open_panel()
+        self.widget(tk.Button, "×", window=self.ui._gap_window).invoke()
+        self.app._sync_gap_anchor()
+        self.assertIsNone(self.ui._gap_window)
+        self.widget(tk.Button, "浮条").invoke()
+        self.widget(tk.Button, "×", window=self.ui._gap_window).invoke()
+        note.write_text(source + "  - [ ] 等单测 #等待\n", encoding="utf-8")
+        self.app._sync_gap_anchor()
+        anchor = self.ui._gap_window
+        self.ui.root.update()
+        heading = self.widget(tk.Label, "🎯 修复回放", window=anchor)
+        x, y = anchor.winfo_x(), anchor.winfo_y()
+        heading.event_generate("<ButtonPress-1>", rootx=x + 20, rooty=y + 10)
+        heading.event_generate("<Motion>", state=0x0100, rootx=x + 10, rooty=y + 45)
+        self.ui.root.update_idletasks()
+        self.assertEqual((anchor.winfo_x(), anchor.winfo_y()), (x - 10, y + 35))
+
+        self.ui.close_panel()
+        finished = []
+        self.ui.show_anchor_bar("核对日志", 1, on_finish=lambda: finished.append(True))
+        self.assertTrue(self.ui.anchor_bar_visible())
+        self.assertIsNone(self.ui._gap_window)
+        self.app._sync_gap_anchor()
+        self.assertIsNone(self.ui._gap_window)
+        self.ui.update_anchor_status("后台评阅完成")
+        self.assertEqual(self.ui._anchor_status_var.get(), "后台评阅完成")
+        self.wait_for_tk(3800)
+        self.run_action()
+        self.assertEqual(finished, [True])
+        self.assertFalse(self.ui.anchor_bar_visible())
+        anchor = self.ui._gap_window
+        self.widget(tk.Label, "等待：等构建（共 2 步）", window=anchor)
+        self.assertEqual((anchor.winfo_x(), anchor.winfo_y()), (x - 10, y + 35))
+
+        note.write_text(source.replace(" #等待", ""), encoding="utf-8")
+        self.app._sync_gap_anchor()
+        self.ui.show_anchor_bar("核对日志", 180)
+        note.write_text(source, encoding="utf-8")
+        self.ui.close_anchor_bar()
+        self.run_action()
+        self.widget(tk.Label, "等待：等构建", window=self.ui._gap_window)
+
+    def test_waiting_only_result_keeps_the_primary_focus_open(self):
+        settings = self.app.settings.journal
+        daily_note_path(settings).write_text(
+            "## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 等构建 #等待\n", encoding="utf-8")
+        state = read_focus_state(settings)
+        self.ui.show_result("工作区块已入账", "得分 90", focus=state, focus_settings=settings)
+        window = self.ui._quiz_window
+        self.widget(tk.Label, "修复回放 · 等待推进中", window=window)
+        self.assertFalse(any(isinstance(widget, tk.Button) and "完成当前焦点" in widget.cget("text")
+                             for widget in self.widgets(window)))
+        self.assertEqual(read_focus_state(settings).current, state.current)
+
     def test_actions_close_first_and_use_existing_app_operations(self):
-        self.app._enter_wrap_up(notify=False)
+        settled = []
+        self.app._manual_settlement = lambda *, wrap_up=False: settled.append(wrap_up)
         self.open_panel().focus_get().event_generate("<Control-KeyPress-1>")
+        self.assertIsNone(self.ui._panel_window)
+        self.run_action()
+        self.assertEqual(settled, [False])
+        self.assertFalse(self.app.pending_wrap_up)
+        self.assertFalse(self.app._is_paused())
+
+        self.app._enter_wrap_up(notify=False)
+        self.open_panel()
+        self.widget(tk.Button, "恢复计时（已收工）").invoke()
         self.assertIsNone(self.ui._panel_window)
         self.run_action()
         self.assertFalse(self.app._is_paused())
@@ -598,7 +835,7 @@ class PanelTests(unittest.TestCase):
         self.assertIn("-2.50", balance.cget("text"))
         self.assertIn(self.app.settings.reward_unit, balance.cget("text"))
         self.assertNotEqual(balance.cget("fg"), positive_color)
-        for label in ("今日收工（结算后生效）", "结束有意继续（至", "恢复刷网页守护"):
+        for label in ("1  立即结算", "今日收工（结算后生效）", "结束有意继续（至", "恢复刷网页守护"):
             with self.subTest(label=label):
                 self.widget(tk.Button, label)
         self.app._enter_wrap_up(notify=False)
@@ -607,7 +844,43 @@ class PanelTests(unittest.TestCase):
         self.run_action()
         self.assertIn("自动恢复", self.widget(tk.Label, "今日已收工").cget("text"))
         self.widget(tk.Label, "ActivityWatch 离线")
+        self.widget(tk.Button, "1  立即结算（已收工）")
         self.widget(tk.Button, "恢复计时（已收工）")
+
+    def test_settle_now_credits_block_without_pausing_tracking(self):
+        notices = []
+        self.ui.notify = lambda title, message: notices.append((title, message))
+        self.app._poll = lambda: None
+        self.app._tracking_status("区块 18.0 分钟")
+        self.app._settle_now()
+        self.assertTrue(self.app.manual)
+        self.assertFalse(self.app.pending_wrap_up)
+
+        now = time()
+        work = [Span(now - 1080, now, Context("Code.exe", "ledger.py", "work"))]
+        self.app._observe(Snapshot(now, work, work[0].context, True, True, True, None))
+        self.run_action()
+        window = self.ui._quiz_window
+        self.widget(tk.Text, window=window).insert("1.0", "完成了立即结算功能拆分与快捷面板布局调整")
+        self.widget(tk.Button, "提交答案", window=window).invoke()
+        self.run_action()
+        self.run_action()
+        self.assertFalse(self.app._is_paused())
+        self.assertFalse(self.app.pending_wrap_up)
+        self.assertFalse(self.app.capture_paused.is_set())
+        self.assertGreater(self.ledger.balance(), 0)
+        self.assertEqual(self.app.tracking_text, "区块 0.0 分钟")
+        self.ui.close_quiz_window()
+
+        self.app._settle_now()
+        self.app._observe(Snapshot(now + 10, [], Context("Code.exe", "ledger.py", "work"), True, True, True, None))
+        self.assertFalse(self.app._is_paused())
+        self.assertEqual(notices[-1], ("立即结算", "当前区块还没有可结算工时。"))
+
+        self.app._enter_wrap_up(notify=False)
+        self.app._settle_now()
+        self.assertTrue(self.app._is_paused())
+        self.assertEqual(notices[-1][0], "今日已收工")
 
     def test_modal_and_quiz_keep_their_focus(self):
         self.ui.modal = True

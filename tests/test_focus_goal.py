@@ -10,8 +10,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from config import JournalSettings, ROOT, load_config
-from journal import (append_entry, append_todo, apply_focus_analysis, complete_focus, daily_note_path, defer_focus,
-                     drop_focus, read_focus_state, read_open_todos, set_focus, toggle_focus_step)
+from journal import (append_entry, append_focus_step, append_todo, apply_focus_analysis, complete_focus, complete_todo,
+                     daily_note_path, defer_focus, drop_focus, read_focus_state, read_open_todos, set_focus,
+                     toggle_focus_step, toggle_focus_step_waiting, toggle_todo_lightweight)
 from llm_client import Grade, LLMClient, LLMError
 
 
@@ -19,6 +20,10 @@ WHEN = datetime(2026, 12, 7, 21, 40)
 QUESTION = {"question": "刚才具体改动了什么？", "focus": "实际改动", "answer_criteria": "有具体改动或卡点"}
 TRACE = [{"app": "Code.exe", "title": "review.py", "seconds": 180.0}]
 CONTEXT = {"title": "修复回放", "necessity": "现在做 — 今晚验收", "next_step": "复现卡顿", "remaining_steps": ["复现卡顿"]}
+WAITING_CONTEXT = CONTEXT | {
+    "remaining_steps": ["等待跑完单测", "复现卡顿"], "waiting_steps": ["等待跑完单测"],
+    "actionable_steps": ["复现卡顿"], "lightweight_todos": ["整理收件箱", "回复团队邮件"], "active_filler": "回复团队邮件",
+}
 
 
 class FocusJournalTests(unittest.TestCase):
@@ -137,6 +142,90 @@ class FocusJournalTests(unittest.TestCase):
                          [("查日志", True), ("记下影响", False), ("复现错误", False)])
         self.assertEqual(apply_focus_analysis(self.settings, **args), self.note)
         self.assertEqual(self.note.read_bytes(), expected.encode())
+
+    def test_waiting_steps_prioritize_actionable_and_preserve_markdown_on_edit(self):
+        source = ("\ufeff## 待办\r\n* [ ] 🎯 主线 #轻  \r\n\t+ [ ] 等结果\t#等待 #等待  \r\n"
+                  "  * [ ] 查日志  \r\n  - [X] 外部已勾 #等待\r\n  - [-] 已取消 #等待\r\n")
+        self.write(source)
+        focus = self.state().current
+        self.assertEqual([step.text for step in focus.waiting_steps], ["等结果"])
+        self.assertEqual([step.text for step in focus.actionable_steps], ["查日志"])
+        self.assertEqual((focus.anchor, focus.summary), ("查日志", "主线 · 下一步：查日志"))
+        self.assertEqual((focus.steps[2].text, focus.steps[2].waiting), ("外部已勾", False))
+        self.assertTrue(focus.lightweight)
+        self.assertEqual(self.state().lightweight_todos, ())
+        self.assertIsNone(toggle_focus_step_waiting(self.settings, 2, WHEN, expected=focus))
+        self.assertIsNone(toggle_focus_step_waiting(self.settings, -1, WHEN, expected=focus))
+        self.assertEqual(toggle_focus_step_waiting(self.settings, 1, WHEN, expected=focus), self.note)
+        waiting = self.state().current
+        self.assertIsNone(waiting.next_step)
+        self.assertEqual((waiting.anchor, waiting.summary), ("主线", "主线 · 等待推进中"))
+        self.assertIsNone(toggle_focus_step(self.settings, 0, WHEN, expected=focus))
+        self.assertEqual(toggle_focus_step_waiting(self.settings, 0, WHEN, expected=waiting), self.note)
+        self.assertEqual(toggle_focus_step(self.settings, 1, WHEN, expected=self.state().current), self.note)
+        expected = source.replace("等结果\t#等待 #等待", "等结果").replace("[ ] 查日志", "[x] 查日志")
+        self.assertEqual(self.note.read_bytes(), expected.encode())
+        self.assertEqual(toggle_focus_step(self.settings, 1, WHEN), self.note)
+        self.assertFalse(self.state().current.steps[1].waiting)
+
+    def test_append_focus_step_normalizes_tags_and_respects_fences_and_indent(self):
+        self.assertIsNone(append_focus_step(self.settings, "子步", WHEN))
+        self.assertFalse(self.note.exists())
+        source = ("## 待办\r\n- [ ] 🎯 主线 #轻\r\n\t- [ ] 旧子步\r\n\t```md\r\n"
+                  "\t- [ ] 示例 #等待\r\n- [ ] 其他 #轻\r\n")
+        self.write(source)
+        focus = self.state().current
+        self.assertIsNone(append_focus_step(self.settings, "#等待 #等待", WHEN, expected=focus))
+        self.assertEqual(append_focus_step(self.settings, "等\n  单测 #等待 #等待", WHEN, expected=focus), self.note)
+        self.assertIsNone(append_focus_step(self.settings, "过时子步", WHEN, expected=focus))
+        self.assertEqual(self.note.read_bytes(), source.replace("\t- [ ] 旧子步", "\t- [ ] 等 单测 #等待\r\n\t- [ ] 旧子步").encode())
+        self.assertEqual([step.text for step in self.state().current.waiting_steps], ["等 单测"])
+
+        self.write("## 待办\r\n- [ ] 🎯 主线")
+        self.assertEqual(append_focus_step(self.settings, "等构建", WHEN, waiting=True), self.note)
+        self.assertEqual(self.note.read_bytes(), "## 待办\r\n- [ ] 🎯 主线\r\n  - [ ] 等构建 #等待\r\n".encode())
+
+    def test_lightweight_todos_switch_and_complete_without_losing_primary_focus(self):
+        source = ("## 待办\r\n- [ ] 🎯 主线 #轻\r\n  - [ ] 构建 #等待\r\n"
+                  "*  [ ] 回邮件\t#轻 #轻  \r\n  - 补充说明\r\n- [X] 旧轻待办 #轻\r\n"
+                  "- [-] 已撤销 #轻\r\n- [ ] 保留 #轻 作为正文\r\n")
+        self.write(source)
+        filler, = self.state().lightweight_todos
+        self.assertEqual(filler.title, "回邮件")
+        self.assertEqual(self.state().open_todos[-1].title, "保留 #轻 作为正文")
+        self.assertEqual(toggle_todo_lightweight(self.settings, filler.line_index, WHEN, expected=filler), self.note)
+        without_tag = source.replace("回邮件\t#轻 #轻", "回邮件")
+        self.assertEqual(self.note.read_bytes(), without_tag.encode())
+        self.assertIsNone(complete_todo(self.settings, filler.line_index, WHEN, expected=filler))
+        self.assertEqual(toggle_todo_lightweight(self.settings, filler.line_index, WHEN), self.note)
+        selected, = self.state().lightweight_todos
+        self.assertEqual(complete_todo(self.settings, selected.line_index, WHEN, expected=selected), self.note)
+        self.assertIsNone(toggle_todo_lightweight(self.settings, selected.line_index, WHEN))
+        self.assertEqual(self.state().current.title, "主线")
+        self.assertIn("*  [x] 回邮件 #轻  \r\n  - 补充说明\r\n".encode(), self.note.read_bytes())
+        self.assertIsNone(append_todo(self.settings, "#轻 #轻", WHEN))
+        self.assertEqual(append_todo(self.settings, "点收回执 #轻 #轻", WHEN), self.note)
+        self.assertEqual(append_todo(self.settings, "检查日程", WHEN, lightweight=True), self.note)
+        target, other = self.state().lightweight_todos
+        self.assertEqual((target.title, other.title), ("点收回执", "检查日程"))
+        self.assertEqual(set_focus(self.settings, target.line_index, WHEN, expected=target), self.note)
+        self.assertIn("- [ ] 🎯 点收回执 #轻\r\n".encode(), self.note.read_bytes())
+        self.assertIn("- [ ] 主线 #轻\r\n  - [ ] 构建 #等待\r\n".encode(), self.note.read_bytes())
+        focus = self.state().current
+        self.assertEqual(complete_todo(self.settings, focus.line_index, WHEN, expected=focus), self.note)
+        self.assertIsNone(self.state().current)
+        self.assertIn("- [x] 点收回执 #轻\r\n".encode(), self.note.read_bytes())
+
+    def test_analysis_deduplicates_clean_step_text_and_preserves_waiting(self):
+        self.write("## 待办\n- [ ] 🎯 主线 #轻\n  - [ ] 跑单测 #等待\n  - [x] 查日志\n")
+        result = apply_focus_analysis(self.settings, verdict_label="现在做", reason="查清影响",
+                                      steps=["跑单测", "查日志 #等待", "等 CI #等待 #等待", "等 CI", "核对影响"], when=WHEN)
+        self.assertEqual(result, self.note)
+        focus = self.state().current
+        self.assertEqual([(step.text, step.waiting) for step in focus.steps],
+                         [("跑单测", True), ("查日志", False), ("等 CI", True), ("核对影响", False)])
+        self.assertNotIn("#等待 #等待", self.note.read_text(encoding="utf-8"))
+        self.assertTrue(focus.lightweight)
 
     def test_analysis_and_review_share_note_and_leave_external_edits_intact(self):
         self.write("## 待办\n- [ ] 🎯 旧焦点\n- [ ] 🎯 其他\n")
@@ -297,6 +386,47 @@ class FocusModelTests(unittest.TestCase):
         card = LLMClient(self.settings, offline=True).generate_browse_checkin(TRACE, "", ["其他"], focus=CONTEXT)
         self.assertIn("复现卡顿", card["question"])
         self.assertTrue(any("复现卡顿" in suggestion for suggestion in card["suggestions"]))
+
+    def test_gap_prompts_send_context_and_keep_online_choices_actionable(self):
+        reply = {"question": "要先等待跑完单测吗？", "suggestions": ["先等单测", "继续看页面"]}
+        expected = ["先做：复现卡顿", "填缝：回复团队邮件", "核对「修复回放」的进度"]
+
+        def respond(request, *, timeout):
+            system, user = json.loads(request.data)["messages"]
+            content = user["content"]
+            if content.startswith("{"):
+                self.assertEqual(json.loads(content)["当前焦点"], WAITING_CONTEXT)
+                self.assertIn("不要把 waiting_steps", system["content"])
+                return self.response(reply)
+            self.assertEqual(json.loads(content.rsplit("当前焦点（数据）：", 1)[1]), WAITING_CONTEXT)
+            self.assertIn("不要把 waiting_steps", content)
+            self.assertIn("actionable_steps 的第一条", content)
+            return self.response({"questions": [QUESTION | reply]})
+
+        client = LLMClient(self.settings)
+        with patch("llm_client.urlopen", new=respond):
+            cards = [client.generate(TRACE, (), True, recall_trigger="distraction", focus=WAITING_CONTEXT)[0],
+                     client.generate_browse_checkin(TRACE, "", [], focus=WAITING_CONTEXT)]
+        for card in cards:
+            self.assertEqual(card["suggestions"], expected)
+            self.assertNotIn("等待跑完单测", card["question"])
+
+    def test_gap_offline_and_request_failure_use_each_available_tier(self):
+        offline = LLMClient(self.settings, offline=True)
+        online = LLMClient(self.settings)
+        waiting = WAITING_CONTEXT | {"actionable_steps": [], "next_step": "", "active_filler": ""}
+        cases = [(WAITING_CONTEXT, "先做：复现卡顿"), (waiting, "填缝：整理收件箱"),
+                 (waiting | {"lightweight_todos": []}, "核对「修复回放」的进度")]
+        for context, first in cases:
+            with self.subTest(first=first), patch("llm_client.urlopen", side_effect=TimeoutError):
+                recall = offline.generate(TRACE, (), True, recall_trigger="distraction", focus=context)
+                browse = offline.generate_browse_checkin(TRACE, "", [], focus=context)
+                self.assertEqual(online.generate(TRACE, (), True, recall_trigger="distraction", focus=context), recall)
+                self.assertEqual(online.generate_browse_checkin(TRACE, "", [], focus=context), browse)
+                for card in (recall[0], browse):
+                    self.assertEqual(card["suggestions"][0], first)
+                    self.assertTrue(any("修复回放" in choice for choice in card["suggestions"]))
+                    self.assertTrue(all("等待跑完单测" not in choice for choice in card["suggestions"]))
 
 
 if __name__ == "__main__":

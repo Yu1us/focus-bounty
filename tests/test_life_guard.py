@@ -14,7 +14,7 @@ from urllib.parse import unquote
 import main
 from aw_tracker import AWTracker, Context, Event, Snapshot, Span, classify
 from config import BrowseGuardSettings, JournalSettings, ROOT, load_config
-from journal import append_browse_note, append_todo, daily_note_path, read_open_todos
+from journal import append_browse_note, append_todo, daily_note_path, read_focus_state, read_open_todos
 from ledger import Ledger
 from llm_client import LLMClient
 from window_control import WindowRef
@@ -258,6 +258,7 @@ class DesktopStub:
     def __init__(self):
         self.root = self
         self.cards = []
+        self.gap = None
         self.status_text = ""
 
     def after(self, delay, callback):
@@ -265,6 +266,9 @@ class DesktopStub:
 
     def status(self, text):
         self.status_text = text
+
+    def notify(self, title, message):
+        pass
 
     def show_browse_guard(self, question, background, todos, durations, complete, *, return_to_work):
         self.cards.append((question, background, todos, durations, complete, return_to_work))
@@ -274,6 +278,12 @@ class DesktopStub:
 
     def close_anchor_bar(self):
         pass
+
+    def update_gap_anchor(self, title, waiting, cue, actions, *, wake=False):
+        self.gap = (title, waiting, cue)
+
+    def close_gap_anchor(self):
+        self.gap = None
 
     def quiz_window_visible(self):
         return False
@@ -466,6 +476,93 @@ class AppTests(unittest.TestCase):
         self.assertEqual(switched, [(work, distraction)])
         self.assert_uncharged()
 
+    def test_gap_poll_tracks_external_edits_and_clears_completed_or_removed_fillers(self):
+        settings = self.app.settings.journal
+        when = datetime.fromtimestamp(self.now)
+        note = daily_note_path(settings, when)
+        source = "## 今日待办\n- [ ] 🎯 主线任务\n  - [ ] 等构建\n- [ ] 发回执 #轻\n"
+        note.write_text(source, encoding="utf-8")
+
+        class Tracker:
+            def poll(_, anchor, *, guard_only):
+                return Snapshot(self.now, [], None, False, False, True, None)
+
+        self.app.tracker = Tracker()
+        self.app._poll()
+        self.assertIsNone(self.app.ui.gap)
+        waiting = source.replace("等构建", "等构建 #等待")
+        note.write_text(waiting, encoding="utf-8")
+        self.app._poll()
+        self.assertEqual(self.app.ui.gap, ("主线任务", ("等构建",), "可填缝：发回执"))
+        state = read_focus_state(settings, when)
+        self.app._sync_gap_anchor(state, state.lightweight_todos[0])
+        note.write_text("# 外部插入行\n" + source, encoding="utf-8")
+        self.app._poll()
+        self.assertEqual(self.app.ui.gap, ("主线任务", (), "填缝中：发回执"))
+        for replacement in ("- [x] 发回执 #轻\n", "", "- [ ] 发回执\n"):
+            note.write_text(source.replace("- [ ] 发回执 #轻\n", replacement), encoding="utf-8")
+            self.app._poll()
+            self.assertIsNone(self.app.active_filler)
+            self.assertIsNone(self.app.ui.gap)
+            note.write_text(source, encoding="utf-8")
+            state = read_focus_state(settings, when)
+            self.app._sync_gap_anchor(state, state.lightweight_todos[0])
+        note.write_text(source + "- [ ] 发回执 #轻\n", encoding="utf-8")
+        state = read_focus_state(settings, when)
+        self.app._sync_gap_anchor(state, state.lightweight_todos[0])
+        self.assertIsNotNone(self.app.active_filler)
+        note.write_text(source, encoding="utf-8")
+        self.app._poll()
+        self.assertIsNone(self.app.active_filler)
+        self.assertIsNone(self.app.ui.gap)
+        self.assert_uncharged()
+
+    def test_gap_anchor_hides_at_wrap_up_and_resets_at_note_day_boundary(self):
+        settings = self.app.settings.journal
+        source = "## 今日待办\n- [ ] 🎯 主线任务\n  - [ ] 等构建 #等待\n- [ ] 发回执 #轻\n"
+        when = datetime.fromtimestamp(self.now)
+        daily_note_path(settings, when).write_text(source, encoding="utf-8")
+        state = read_focus_state(settings, when)
+        self.app._sync_gap_anchor(state, state.lightweight_todos[0])
+        self.assertIsNotNone(self.app.ui.gap)
+        self.app._enter_wrap_up(notify=False)
+        self.app._sync_gap_anchor()
+        self.assertIsNone(self.app.ui.gap)
+        self.app._resume_tracking()
+        self.assertEqual(self.app.ui.gap[2], "填缝中：发回执")
+        tomorrow = datetime(2026, 12, 7)
+        daily_note_path(settings, tomorrow).write_text(source.replace("等构建 #等待", "等构建"), encoding="utf-8")
+        self.now = tomorrow.timestamp()
+        self.app.polling = True
+        self.app._tick()
+        self.assertIsNone(self.app.ui.gap)
+        self.assertIsNone(self.app.active_filler)
+
+    def test_browse_and_recall_keep_primary_anchor_with_tiered_gaps(self):
+        settings = self.app.settings.journal
+        when = datetime.fromtimestamp(self.now)
+        note = daily_note_path(settings, when)
+        source = ("## 今日待办\n- [ ] 🎯 主线任务\n  - [ ] 等构建 #等待\n  - [ ] 核对日志\n"
+                  "- [ ] 发回执 #轻\n- [ ] 改日程 #轻\n")
+        note.write_text(source, encoding="utf-8")
+        state = read_focus_state(settings, when)
+        filler = state.lightweight_todos[1]
+        self.app._sync_gap_anchor(state, filler)
+        context = main._focus_context(state, filler)
+        self.assertEqual(context["waiting_steps"], ["等构建"])
+        self.assertEqual(context["actionable_steps"], ["核对日志"])
+        self.assertEqual(context["lightweight_todos"], ["发回执", "改日程"])
+        self.assertEqual(context["active_filler"], "改日程")
+        self.app._start_browse(web_snapshot(self.now), automatic=False)
+        question, _, todos, *_ = self.app.ui.cards[-1]
+        self.assertEqual(todos[:2], ["🎯 主线任务 · 下一步：核对日志", "填缝中：改日程"])
+        self.assertEqual(question["suggestions"], ["先做：核对日志", "填缝：改日程", "核对「主线任务」的进度"])
+        self.assertEqual(self.app._recall_anchor("等构建", is_user_step=True), "🎯 主线任务 · 此刻可做：核对日志")
+        note.write_text(source.replace("[ ] 核对日志", "[x] 核对日志"), encoding="utf-8")
+        self.assertEqual(self.app._recall_anchor("", is_user_step=False), "🎯 主线任务 · 填缝中：改日程")
+        state = read_focus_state(settings, when)
+        self.app._sync_gap_anchor(state, state.lightweight_todos[1])
+        self.assertEqual(self.app._recall_anchor("", is_user_step=False), "🎯 主线任务 · 可填缝：发回执")
 
 if __name__ == "__main__":
     unittest.main()

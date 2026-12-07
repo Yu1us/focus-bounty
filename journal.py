@@ -18,6 +18,8 @@ HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
 TODO_RE = re.compile(r"^(?:([ \t]+)[-*+]|[-*])[ \t]+\[([ xX-])\](?:[ \t]+([^\r\n]*))?(?=[\r\n]|$)")
 NECESSITY_RE = re.compile(r"^([ \t]+)[-*+][ \t]+必要性[：:][ \t]*([^\r\n]*)")
 FOCUS_PREFIX = re.compile(r"^(?:🎯(?:[ \t]+|$))+")
+WAITING_TAG = re.compile(r"(?:^|[ \t]+)#等待(?:[ \t]+#等待)*$")
+LIGHTWEIGHT_TAG = re.compile(r"(?:^|[ \t]+)#轻(?:[ \t]+#轻)*$")
 FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 LIST_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+")
 WRITE_LOCK = Lock()
@@ -28,6 +30,7 @@ class FocusStep:
     text: str
     done: bool
     line_index: int
+    waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -40,10 +43,19 @@ class TodoItem:
     necessity: str
     necessity_index: int | None
     steps: tuple[FocusStep, ...]
+    lightweight: bool = False
+
+    @property
+    def waiting_steps(self) -> tuple[FocusStep, ...]:
+        return tuple(step for step in self.steps if not step.done and step.waiting)
+
+    @property
+    def actionable_steps(self) -> tuple[FocusStep, ...]:
+        return tuple(step for step in self.steps if not step.done and not step.waiting)
 
     @property
     def next_step(self) -> FocusStep | None:
-        return next((step for step in self.steps if not step.done), None)
+        return next(iter(self.actionable_steps), None)
 
     @property
     def anchor(self) -> str:
@@ -53,7 +65,9 @@ class TodoItem:
     @property
     def summary(self) -> str:
         step = self.next_step
-        return f"{self.title} · 下一步：{step.text}" if step is not None else self.title
+        if step is not None:
+            return f"{self.title} · 下一步：{step.text}"
+        return f"{self.title} · 等待推进中" if self.waiting_steps else self.title
 
 
 @dataclass(frozen=True)
@@ -64,6 +78,10 @@ class FocusState:
     @property
     def open_todos(self) -> tuple[TodoItem, ...]:
         return tuple(item for item in self.items if item.status == " " and item.title)
+
+    @property
+    def lightweight_todos(self) -> tuple[TodoItem, ...]:
+        return tuple(item for item in self.open_todos if item.lightweight and not item.focused)
 
     @property
     def current(self) -> TodoItem | None:
@@ -262,7 +280,7 @@ def _todo_items(lines: list[str], heading: str) -> tuple[TodoItem, ...]:
             continue
         raw = match[3] or ""
         prefix = FOCUS_PREFIX.match(raw)
-        title = raw[prefix.end():].strip() if prefix else raw.strip()
+        title, lightweight = LIGHTWEIGHT_TAG.subn("", FOCUS_PREFIX.sub("", raw).strip())
         necessity = ""
         necessity_index = None
         steps = []
@@ -273,15 +291,17 @@ def _todo_items(lines: list[str], heading: str) -> tuple[TodoItem, ...]:
                 boundary = child_index
                 break
             step = TODO_RE.match(child)
-            if step and step[2] != "-" and step[3] and step[3].strip():
-                steps.append(FocusStep(step[3].strip(), step[2] != " ", child_index))
+            if step and step[2] != "-":
+                text, waiting = WAITING_TAG.subn("", (step[3] or "").strip())
+                if text:
+                    steps.append(FocusStep(text, step[2] != " ", child_index, bool(waiting) and step[2] == " "))
             detail = NECESSITY_RE.match(child)
             if detail and necessity_index is None:
                 necessity, necessity_index = detail[2].strip(), child_index
         # Insert before the children of a malformed fence so its code stays with its original list item.
         body_end = index + 1 if index in open_list_fences else _todo_end(lines, index, boundary)
         items.append(TodoItem(title, match[2], bool(prefix), index, body_end,
-                              necessity, necessity_index, tuple(steps)))
+                              necessity, necessity_index, tuple(steps), bool(lightweight)))
     return tuple(items)
 
 
@@ -333,10 +353,10 @@ def set_focus(settings: JournalSettings, line_index: int, when: datetime | None 
 
 
 def append_todo(settings: JournalSettings, text: str, when: datetime | None = None, *,
-                set_as_focus: bool = False) -> Path | None:
+                set_as_focus: bool = False, lightweight: bool = False) -> Path | None:
     now = when or datetime.now()
     path = daily_note_path(settings, now)
-    clean = FOCUS_PREFIX.sub("", " ".join(text.split()))
+    clean, tagged = LIGHTWEIGHT_TAG.subn("", FOCUS_PREFIX.sub("", " ".join(text.split())))
     if path is None or not clean:
         return None
 
@@ -346,13 +366,15 @@ def append_todo(settings: JournalSettings, text: str, when: datetime | None = No
         current = state.current
         _mark_focus(lines, state.items, current.line_index if current is not None and not set_as_focus else None)
         marker = "🎯 " if set_as_focus else ""
-        return _insert_under_section("".join(lines), settings.todo_heading, f"- [ ] {marker}{clean}", task=True)
+        tag = " #轻" if lightweight or tagged else ""
+        return _insert_under_section("".join(lines), settings.todo_heading, f"- [ ] {marker}{clean}{tag}", task=True)
 
     return _write(path, edit, create=True)
 
 
-def _edit_focus(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
-                edit: Callable[[list[str], TodoItem], bool], *, clear: bool = False) -> Path | None:
+def _edit_open_todo(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
+                    edit: Callable[[list[str], TodoItem], bool], *, line_index: int | None = None,
+                    clear: bool = False) -> Path | None:
     now = when or datetime.now()
     path = daily_note_path(settings, now)
     if path is None:
@@ -362,10 +384,14 @@ def _edit_focus(settings: JournalSettings, when: datetime | None, expected: Todo
         lines = existing.splitlines(keepends=True)
         state = FocusState(now, _todo_items(lines, settings.todo_heading))
         current = state.current
-        if current is None or (expected is not None and current != expected):
+        target = current if line_index is None else next(
+            (item for item in state.open_todos if item.line_index == line_index), None
+        )
+        if target is None or (expected is not None and target != expected):
             return None
-        _mark_focus(lines, state.items, None if clear else current.line_index)
-        return "".join(lines) if edit(lines, current) else None
+        keep_focus = current is not None and not (clear and current == target)
+        _mark_focus(lines, state.items, current.line_index if keep_focus else None)
+        return "".join(lines) if edit(lines, target) else None
 
     return _write(path, update)
 
@@ -377,6 +403,29 @@ def _set_status(lines: list[str], index: int, status: str) -> None:
     lines[index] = line[:start] + status + line[start + 1:]
 
 
+def _set_tag(lines: list[str], index: int, tag: re.Pattern[str], suffix: str) -> None:
+    original = lines[index]
+    visible = original.lstrip("\ufeff")
+    match = TODO_RE.match(visible)
+    text = match[3].rstrip(" \t")
+    start = match.start(3) + len(original) - len(visible)
+    lines[index] = original[:start] + tag.sub("", text) + suffix + original[start + len(text):]
+
+
+def toggle_todo_lightweight(settings: JournalSettings, line_index: int, when: datetime | None = None, *,
+                            expected: TodoItem | None = None) -> Path | None:
+    def edit(lines: list[str], item: TodoItem) -> bool:
+        _set_tag(lines, item.line_index, LIGHTWEIGHT_TAG, "" if item.lightweight else " #轻")
+        return True
+
+    return _edit_open_todo(settings, when, expected, edit, line_index=line_index)
+
+
+def complete_todo(settings: JournalSettings, line_index: int, when: datetime | None = None, *,
+                  expected: TodoItem | None = None) -> Path | None:
+    return _resolve_todo(settings, when, expected, "x", line_index=line_index)
+
+
 def toggle_focus_step(settings: JournalSettings, step_index: int, when: datetime | None = None, *,
                       expected: TodoItem | None = None) -> Path | None:
     def edit(lines: list[str], current: TodoItem) -> bool:
@@ -384,33 +433,80 @@ def toggle_focus_step(settings: JournalSettings, step_index: int, when: datetime
             return False
         step = current.steps[step_index]
         _set_status(lines, step.line_index, " " if step.done else "x")
+        if step.waiting:
+            _set_tag(lines, step.line_index, WAITING_TAG, "")
         return True
 
-    return _edit_focus(settings, when, expected, edit)
+    return _edit_open_todo(settings, when, expected, edit)
 
 
-def _resolve_focus(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
-                   status: str) -> Path | None:
+def toggle_focus_step_waiting(settings: JournalSettings, step_index: int, when: datetime | None = None, *,
+                              expected: TodoItem | None = None) -> Path | None:
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        if not 0 <= step_index < len(current.steps) or current.steps[step_index].done:
+            return False
+        step = current.steps[step_index]
+        _set_tag(lines, step.line_index, WAITING_TAG, "" if step.waiting else " #等待")
+        return True
+
+    return _edit_open_todo(settings, when, expected, edit)
+
+
+def _resolve_todo(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
+                  status: str, *, line_index: int | None = None) -> Path | None:
     def edit(lines: list[str], current: TodoItem) -> bool:
         _set_status(lines, current.line_index, status)
         return True
 
-    return _edit_focus(settings, when, expected, edit, clear=True)
+    return _edit_open_todo(settings, when, expected, edit, line_index=line_index, clear=True)
 
 
 def complete_focus(settings: JournalSettings, when: datetime | None = None, *,
                    expected: TodoItem | None = None) -> Path | None:
-    return _resolve_focus(settings, when, expected, "x")
+    return _resolve_todo(settings, when, expected, "x")
 
 
 def defer_focus(settings: JournalSettings, when: datetime | None = None, *,
                 expected: TodoItem | None = None) -> Path | None:
-    return _resolve_focus(settings, when, expected, " ")
+    return _resolve_todo(settings, when, expected, " ")
 
 
 def drop_focus(settings: JournalSettings, when: datetime | None = None, *,
                expected: TodoItem | None = None) -> Path | None:
-    return _resolve_focus(settings, when, expected, "-")
+    return _resolve_todo(settings, when, expected, "-")
+
+
+def _todo_newline(lines: list[str], index: int) -> str:
+    parent = lines[index]
+    return "\r\n" if parent.endswith("\r\n") or (not parent.endswith("\n") and any(
+        line.endswith("\r\n") for line in lines
+    )) else "\n"
+
+
+def _step_indent(lines: list[str], item: TodoItem, default: str = "  ") -> str:
+    return TODO_RE.match(lines[item.steps[0].line_index].lstrip("\ufeff"))[1] if item.steps else default
+
+
+def _insert_steps(lines: list[str], end: int, additions: list[str], newline: str) -> None:
+    if not lines[end - 1].endswith(("\r", "\n")):
+        lines[end - 1] += newline
+    lines[end:end] = additions
+
+
+def append_focus_step(settings: JournalSettings, text: str, when: datetime | None = None, *,
+                      waiting: bool = False, expected: TodoItem | None = None) -> Path | None:
+    clean, tagged = WAITING_TAG.subn("", " ".join(text.split()))
+    if not clean:
+        return None
+
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        newline = _todo_newline(lines, current.line_index)
+        indent = _step_indent(lines, current)
+        suffix = " #等待" if waiting or tagged else ""
+        _insert_steps(lines, current.body_end, [f"{indent}- [ ] {clean}{suffix}{newline}"], newline)
+        return True
+
+    return _edit_open_todo(settings, when, expected, edit)
 
 
 def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reason: str, steps: list[str] | tuple[str, ...],
@@ -419,10 +515,7 @@ def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reaso
 
     def edit(lines: list[str], current: TodoItem) -> bool:
         index = current.line_index
-        parent = lines[index]
-        newline = "\r\n" if parent.endswith("\r\n") or (not parent.endswith("\n") and any(
-            line.endswith("\r\n") for line in lines
-        )) else "\n"
+        newline = _todo_newline(lines, index)
         indent = "  "
         if current.necessity_index is not None:
             detail_index = current.necessity_index
@@ -431,27 +524,24 @@ def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reaso
             indent = match[1]
             content_end = match.start(2) + len(match[2].rstrip(" \t"))
             lines[detail_index] = original[:match.start(2)] + detail + original[content_end:]
-        if current.steps:
-            indent = TODO_RE.match(lines[current.steps[0].line_index])[1]
+        indent = _step_indent(lines, current, indent)
         known = {" ".join(step.text.split()).casefold() for step in current.steps}
         additions = []
         for step in steps:
-            clean = " ".join(step.split())
+            clean, tagged = WAITING_TAG.subn("", " ".join(step.split()))
             if clean and clean.casefold() not in known:
                 known.add(clean.casefold())
-                additions.append(f"{indent}- [ ] {clean}{newline}")
+                suffix = " #等待" if tagged else ""
+                additions.append(f"{indent}- [ ] {clean}{suffix}{newline}")
         if additions:
-            end = current.body_end
-            if not lines[end - 1].endswith(("\r", "\n")):
-                lines[end - 1] += newline
-            lines[end:end] = additions
+            _insert_steps(lines, current.body_end, additions, newline)
         if current.necessity_index is None:
             if not lines[index].endswith(("\r", "\n")):
                 lines[index] += newline
             lines.insert(index + 1, f"{indent}- 必要性：{detail}{newline}")
         return True
 
-    return _edit_focus(settings, when, expected, edit)
+    return _edit_open_todo(settings, when, expected, edit)
 
 
 def _topic_summary(trace: list[dict[str, str | float]]) -> tuple[str, str]:
