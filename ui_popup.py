@@ -24,6 +24,7 @@ from screen_capture import native
 
 log = logging.getLogger(__name__)
 BrowseAction = Literal["continue", "finish", "mute", "dismiss"]
+LongAwayAction = Literal["review", "fallback", "dismiss"]
 PanelAction = tuple[str | Callable[[], str], Callable[[], None]]
 FocusDecision = Literal["adopt", "defer", "drop"]
 TITLE = "工作记账助手"
@@ -219,6 +220,7 @@ class Desktop:
         self._panel_refresh_timer: str | None = None
         self._quiz_window: tk.Toplevel | None = None
         self._browse_window: tk.Toplevel | None = None
+        self._long_away_window: tk.Toplevel | None = None
         self._quiz_mode: str = ""
         self._busy_timer: str | None = None
         self._busy_bar: ttk.Progressbar | None = None
@@ -272,7 +274,8 @@ class Desktop:
             self.icon.notify(message, title)
 
     @contextmanager
-    def _modal_dialog(self, title: str, *, body_bg: str = PANEL_CARD, keep_panel: bool = False):
+    def _modal_dialog(self, title: str, *, body_bg: str = PANEL_CARD, keep_panel: bool = False,
+                      min_width: int = 440):
         if not keep_panel:
             self.close_panel()
         window = tk.Toplevel(self.root)
@@ -282,7 +285,7 @@ class Desktop:
             window.title(title)
             window.resizable(False, False)
             window.attributes("-topmost", True)
-            wrap = min(round(440 * window.winfo_fpixels("1i") / 96), window.winfo_screenwidth() - 112)
+            wrap = min(round(min_width * window.winfo_fpixels("1i") / 96), window.winfo_screenwidth() - 112)
             panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
             panel.pack(fill="both", expand=True)
             header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=9)
@@ -306,7 +309,8 @@ class Desktop:
                 window.destroy()
 
     def _wait_dialog(self, window: tk.Toplevel, body: tk.Frame, focus: tk.Widget, submit: Callable[[], None], *,
-                     min_body_width: int = 1, max_body_height: int | None = None) -> None:
+                     min_body_width: int = 1, max_body_height: int | None = None,
+                     dynamic_height: bool = False) -> None:
         window.bind("<Return>", lambda _event: submit())
         window.bind("<Escape>", lambda _event: window.destroy())
         window.protocol("WM_DELETE_WINDOW", window.destroy)
@@ -321,27 +325,53 @@ class Desktop:
         get_bounds(hwnd, byref(bounds))
 
         canvas = body.master
-        width, height = max(body.winfo_reqwidth(), min_body_width), body.winfo_reqheight()
+        width = max(body.winfo_reqwidth(), min_body_width)
         available_height = work.bottom - work.top - (bounds.bottom - bounds.top) + canvas.winfo_reqheight()
-        preferred_height = height if max_body_height is None else round(max_body_height * window.winfo_fpixels("1i") / 96)
-        visible_height = max(1, min(height, available_height, preferred_height))
-        canvas.configure(width=width, height=visible_height, scrollregion=(0, 0, width, height))
-        if visible_height < height:
-            scrollbar = ttk.Scrollbar(canvas.master, orient="vertical", command=canvas.yview, takefocus=False)
-            scrollbar.pack(side="right", fill="y")
-            canvas.configure(yscrollcommand=scrollbar.set)
-            window.bind("<MouseWheel>", lambda event: canvas.yview_scroll(int(-event.delta / 120), "units"))
+        height_limit = available_height if max_body_height is None else min(
+            available_height, round(max_body_height * window.winfo_fpixels("1i") / 96)
+        )
+        scrollbar: ttk.Scrollbar | None = None
+        scroll_state = [0, 0]
 
-            def reveal_focus(event):
+        def sync_scroll(_event=None) -> None:
+            nonlocal scrollbar
+            req_height = max(1, body.winfo_reqheight())
+            visible = max(1, min(req_height, height_limit))
+            if scroll_state == [req_height, visible]:
+                return
+            scroll_state[:] = [req_height, visible]
+            canvas.configure(width=width, height=visible, scrollregion=(0, 0, width, req_height))
+            if visible < req_height:
+                if scrollbar is None:
+                    scrollbar = ttk.Scrollbar(canvas.master, orient="vertical", command=canvas.yview, takefocus=False)
+                    canvas.configure(yscrollcommand=scrollbar.set)
+                if not scrollbar.winfo_ismapped():
+                    scrollbar.pack(side="right", fill="y")
+            else:
+                if scrollbar is not None and scrollbar.winfo_ismapped():
+                    scrollbar.pack_forget()
+                canvas.yview_moveto(0)
+
+        sync_scroll()
+        if dynamic_height or scroll_state[1] < scroll_state[0]:
+            def on_wheel(event) -> None:
+                if canvas.winfo_height() < body.winfo_reqheight():
+                    canvas.yview_scroll(int(-event.delta / 120), "units")
+
+            def reveal_focus(event) -> None:
                 widget = event.widget
-                if str(widget).startswith(f"{body}."):
+                total_height = body.winfo_reqheight()
+                if total_height > canvas.winfo_height() and str(widget).startswith(f"{body}."):
                     top = widget.winfo_rooty() - canvas.winfo_rooty()
                     bottom = top + widget.winfo_height()
                     shift = min(0, top) or max(0, bottom - canvas.winfo_height())
                     if shift:
-                        canvas.yview_moveto((canvas.canvasy(0) + shift) / height)
+                        canvas.yview_moveto((canvas.canvasy(0) + shift) / total_height)
 
+            window.bind("<MouseWheel>", on_wheel)
             window.bind("<FocusIn>", reveal_focus)
+        if dynamic_height:
+            body.bind("<Configure>", sync_scroll)
 
         window.update_idletasks()
         get_bounds(hwnd, byref(bounds))
@@ -548,35 +578,184 @@ class Desktop:
             self._wait_dialog(window, body, buttons[0], submit, min_body_width=wrap, max_body_height=360)
         return chosen
 
-    def _confirm_focus_analysis(self, focus: TodoItem, analysis: FocusAnalysis) -> FocusDecision | None:
-        chosen = None
+    def _confirm_focus_analysis(
+        self, focus: TodoItem, analysis: FocusAnalysis
+    ) -> tuple[FocusDecision, tuple[str, ...]] | None:
+        chosen: tuple[FocusDecision, tuple[str, ...]] | None = None
         primary = {"do_now": "adopt", "defer": "defer", "drop": "drop"}[analysis.verdict]
-        with self._modal_dialog("AI 审视拆解", keep_panel=True) as (window, _, body, footer, wrap):
+        with self._modal_dialog("理一下这件事", keep_panel=True, min_width=540) as (window, _, body, footer, wrap):
+            rows: list[dict] = []
+
+            def set_button_state(button: tk.Button, enabled: bool, *, bg: str = PANEL_CARD,
+                                 border: str = PANEL_BORDER) -> None:
+                button.configure(
+                    state="normal" if enabled else "disabled",
+                    cursor="hand2" if enabled else "",
+                    bg=bg,
+                    highlightbackground=border,
+                )
+
             def choose(action: FocusDecision) -> None:
                 nonlocal chosen
-                chosen = action
+                steps = (
+                    tuple(" ".join(item["text"].get().split()) for item in rows
+                          if item["checked"].get() and item["text"].get().strip())
+                    if action == "adopt" else ()
+                )
+                chosen = (action, steps)
                 window.destroy()
 
-            for text, color in ((f"🎯 {focus.title}", PANEL_GREEN),
-                                (analysis.verdict_label, FOCUS_COLORS[analysis.verdict_label]),
-                                (analysis.reason, PANEL_INK),
-                                *((f"•  {step}", PANEL_INK) for step in analysis.steps)):
-                tk.Label(body, text=text, fg=color, bg=PANEL_CARD, font=PANEL_FONT, wraplength=wrap - 24,
-                         anchor="w", justify="left").pack(fill="x", padx=12, pady=3)
+            tk.Label(body, text=f"🎯 {focus.title}", fg=PANEL_GREEN, bg=PANEL_CARD,
+                     font=(PANEL_FONT[0], PANEL_FONT[1], "bold"), wraplength=wrap - 24,
+                     anchor="w", justify="left").pack(fill="x", padx=12, pady=(10, 2))
+            tk.Label(body, text=analysis.verdict_label, fg=FOCUS_COLORS[analysis.verdict_label], bg=PANEL_CARD,
+                     font=(PANEL_FONT[0], PANEL_FONT[1], "bold"), wraplength=wrap - 24,
+                     anchor="w", justify="left").pack(fill="x", padx=12, pady=2)
+            tk.Label(body, text=analysis.reason, fg=PANEL_INK, bg=PANEL_CARD, font=PANEL_FONT,
+                     wraplength=wrap - 24, anchor="w", justify="left").pack(fill="x", padx=12, pady=(2, 6))
+            tk.Frame(body, bg=PANEL_BORDER, height=1).pack(fill="x", padx=12, pady=(4, 6))
+            tk.Label(body, text="下一步（可勾选、修改、调序或增删）", fg=PANEL_MUTED, bg=PANEL_CARD,
+                     font=PANEL_FONT, anchor="w").pack(fill="x", padx=12, pady=(0, 4))
+
+            rows_frame = tk.Frame(body, bg=PANEL_CARD)
+            rows_frame.pack(fill="x")
+            empty_label = tk.Label(rows_frame, text="暂无子步（采纳时仅写入必要性）", fg=PANEL_MUTED,
+                                   bg=PANEL_CARD, font=PANEL_FONT, anchor="w")
+
+            toolbar = tk.Frame(body, bg=PANEL_CARD)
+            toolbar.pack(fill="x", padx=12, pady=(6, 10))
+
+            def refresh_selection_controls() -> None:
+                has_rows = bool(rows)
+                all_checked = has_rows and all(item["checked"].get() for item in rows)
+                any_checked = has_rows and any(item["checked"].get() for item in rows)
+                set_button_state(select_all_btn, has_rows and not all_checked, bg=PANEL_BG, border=PANEL_BG)
+                set_button_state(clear_all_btn, any_checked, bg=PANEL_BG, border=PANEL_BG)
+
+            def refresh_rows() -> None:
+                empty_label.pack_forget()
+                for item in rows:
+                    item["frame"].pack_forget()
+                if not rows:
+                    empty_label.pack(fill="x", padx=12, pady=6)
+                else:
+                    last = len(rows) - 1
+                    for index, item in enumerate(rows):
+                        item["frame"].lift()
+                        item["frame"].pack(fill="x", padx=12, pady=3)
+                        set_button_state(item["up"], index > 0)
+                        set_button_state(item["down"], index < last)
+                refresh_selection_controls()
+
+            def move_row(item: dict, delta: int) -> None:
+                index = rows.index(item)
+                target = index + delta
+                if not 0 <= target < len(rows):
+                    return
+                rows[index], rows[target] = rows[target], rows[index]
+                refresh_rows()
+
+            def remove_row(item: dict) -> None:
+                if item not in rows:
+                    return
+                rows.remove(item)
+                item["frame"].destroy()
+                refresh_rows()
+
+            def add_row(initial: str = "", *, focus_entry: bool = False) -> None:
+                row = tk.Frame(rows_frame, bg=PANEL_CARD)
+                checked = tk.BooleanVar(master=window, value=True)
+                text_var = tk.StringVar(master=window, value=initial)
+                item: dict = {"frame": row, "checked": checked, "text": text_var}
+
+                check = tk.Checkbutton(
+                    row,
+                    variable=checked,
+                    bg=PANEL_CARD,
+                    activebackground=PANEL_CARD,
+                    fg=PANEL_GREEN,
+                    activeforeground=PANEL_GREEN,
+                    selectcolor=PANEL_CARD,
+                    highlightthickness=0,
+                    takefocus=True,
+                    cursor="hand2",
+                )
+                shell = tk.Frame(row, bg=PANEL_BORDER, padx=1, pady=1)
+                inner = tk.Frame(shell, bg=PANEL_CARD, padx=7, pady=4)
+                inner.pack(fill="both", expand=True)
+                entry = tk.Entry(
+                    inner,
+                    textvariable=text_var,
+                    font=PANEL_FONT,
+                    bg=PANEL_CARD,
+                    fg=PANEL_INK,
+                    insertbackground=PANEL_GREEN,
+                    selectbackground="#cce3d9",
+                    selectforeground=PANEL_INK,
+                    relief="flat",
+                    borderwidth=0,
+                    highlightthickness=0,
+                )
+                entry.pack(fill="both", expand=True)
+                entry.bind("<FocusIn>", lambda _e, shell=shell: shell.configure(bg=PANEL_GREEN), add="+")
+                entry.bind("<FocusOut>", lambda _e, shell=shell: shell.configure(bg=PANEL_BORDER), add="+")
+
+                up_btn = _dialog_button(row, "↑", lambda item=item: move_row(item, -1), padx=6, pady=2)
+                down_btn = _dialog_button(row, "↓", lambda item=item: move_row(item, 1), padx=6, pady=2)
+                delete_btn = _dialog_button(row, "×", lambda item=item: remove_row(item), padx=6, pady=2)
+
+                check.pack(side="left", padx=(0, 4))
+                delete_btn.pack(side="right", padx=(2, 0))
+                down_btn.pack(side="right", padx=(2, 0))
+                up_btn.pack(side="right", padx=(6, 0))
+                shell.pack(side="left", fill="x", expand=True)
+
+                def sync_checked(*_args) -> None:
+                    active = checked.get()
+                    bg = PANEL_CARD if active else PANEL_BG
+                    inner.configure(bg=bg)
+                    entry.configure(fg=PANEL_INK if active else PANEL_MUTED, bg=bg)
+                    refresh_selection_controls()
+
+                checked.trace_add("write", sync_checked)
+                item.update(entry=entry, up=up_btn, down=down_btn, delete=delete_btn, check=check)
+                rows.append(item)
+                refresh_rows()
+                if focus_entry:
+                    window.update_idletasks()
+                    entry.focus_set()
+
+            def set_all_checked(value: bool) -> None:
+                for item in rows:
+                    item["checked"].set(value)
+                refresh_selection_controls()
+
+            add_btn = _dialog_button(toolbar, "+ 新增子步", lambda: add_row("", focus_entry=True), padx=8, pady=4)
+            add_btn.pack(side="left")
+            clear_all_btn = _dialog_button(toolbar, "全不选", lambda: set_all_checked(False), subtle=True, padx=8, pady=4)
+            clear_all_btn.pack(side="right")
+            select_all_btn = _dialog_button(toolbar, "全选", lambda: set_all_checked(True), subtle=True, padx=8, pady=4)
+            select_all_btn.pack(side="right", padx=(0, 4))
+
+            for step in analysis.steps:
+                add_row(step)
+            if not rows:
+                refresh_rows()
+
             ignore = _dialog_button(footer, "忽略", window.destroy, subtle=True)
             ignore.pack(side="right")
-            buttons = [ignore]
             for action, label in (("drop", "砍掉"), ("defer", "延后"), ("adopt", "采纳并写入笔记")):
                 button = _dialog_button(footer, label, lambda action=action: choose(action), primary=action == primary)
                 button.pack(side="right", padx=(0, 5))
-                buttons.append(button)
 
             def submit() -> None:
-                button = window.focus_get()
-                if button in buttons:
-                    button.invoke()
+                focused = window.focus_get()
+                if isinstance(focused, tk.Button) and str(focused.cget("state")) != "disabled":
+                    focused.invoke()
 
-            self._wait_dialog(window, body, ignore, submit, min_body_width=wrap)
+            self._wait_dialog(window, body, ignore, submit, min_body_width=wrap, max_body_height=460,
+                              dynamic_height=True)
+            rows.clear()
         return chosen
 
     def toggle_panel(self, primary: tuple[PanelAction, ...], secondary: tuple[PanelAction, ...], *,
@@ -589,6 +768,9 @@ class Desktop:
             return
         if self.quiz_window_visible():
             self.focus_quiz_window()
+            return
+        if self._long_away_window is not None and self._long_away_window.winfo_exists():
+            self.focus_long_away_split()
             return
         if self._browse_window is not None:
             self.focus_browse_guard()
@@ -788,7 +970,7 @@ class Desktop:
                 nonlocal reviewing
                 reviewing = state
                 review_button.configure(state="disabled")
-                focus_feedback.set("正在审视当前焦点…")
+                focus_feedback.set("正在理一下…")
 
                 def ready(outcome: FocusAnalysis | str) -> None:
                     nonlocal reviewing
@@ -803,19 +985,21 @@ class Desktop:
                         focus_feedback.set(outcome)
                         update_focus(fresh, redraw=True)
                         return
-                    decision = self._confirm_focus_analysis(focus, outcome)
+                    result = self._confirm_focus_analysis(focus, outcome)
                     if self._panel_window is not window:
                         return
-                    if decision is None:
+                    if result is None:
                         changed(True)
                     elif not _is_today(state):
                         changed(False)
-                    elif decision == "adopt":
-                        changed(apply_focus_analysis(focus_settings, verdict_label=outcome.verdict_label,
-                                                     reason=outcome.reason, steps=outcome.steps,
-                                                     when=state.when, expected=focus) is not None)
-                    elif decision in ("defer", "drop"):
-                        resolve(defer_focus if decision == "defer" else drop_focus)
+                    else:
+                        decision, edited_steps = result
+                        if decision == "adopt":
+                            changed(apply_focus_analysis(focus_settings, verdict_label=outcome.verdict_label,
+                                                         reason=outcome.reason, steps=edited_steps,
+                                                         when=state.when, expected=focus) is not None)
+                        elif decision in ("defer", "drop"):
+                            resolve(defer_focus if decision == "defer" else drop_focus)
                     entry.focus_force()
 
                 analyze_focus(state, ready)
@@ -826,7 +1010,7 @@ class Desktop:
 
             actions = tk.Frame(focus_card, bg=card)
             actions.pack(fill="x", pady=(5, 0))
-            review_button = action(actions, "AI 审视拆解", review, primary=True)
+            review_button = action(actions, "理一下", review, primary=True)
             review_button.pack(side="left", padx=(0, 4))
             if reviewing is not None or analyze_focus is None:
                 review_button.configure(state="disabled")
@@ -1496,6 +1680,119 @@ class Desktop:
         window.lift()
         window.focus_force()
 
+    def close_long_away_split(self) -> None:
+        window = self._long_away_window
+        self._long_away_window = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    def focus_long_away_split(self) -> bool:
+        window = self._long_away_window
+        if window is None or not window.winfo_exists():
+            return False
+        window.deiconify()
+        window.attributes("-topmost", True)
+        window.lift()
+        window.focus_force()
+        return True
+
+    def show_long_away_split(
+        self,
+        *,
+        away_range: str,
+        away_minutes: float,
+        work_range: str,
+        work_minutes: float,
+        main_activity: str,
+        fallback_ratio: float,
+        complete: Callable[[LongAwayAction], None],
+    ) -> None:
+        self.close_panel()
+        self.close_long_away_split()
+        window = tk.Toplevel(self.root)
+        self._long_away_window = window
+        window.withdraw()
+        window.title("检测到长离开 · 先处理离开前工时")
+        window.resizable(False, False)
+        window.configure(bg=PANEL_BG)
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
+        panel.pack(fill="both", expand=True)
+
+        handled = False
+
+        def finish(action: LongAwayAction) -> None:
+            nonlocal handled
+            if handled:
+                return
+            handled = True
+            self.close_long_away_split()
+            complete(action)
+
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=9)
+        header.pack(side="top", fill="x", pady=(0, 12))
+        tk.Label(header, text="检测到长离开 · 先处理离开前工时", bg=PANEL_GREEN, fg=PANEL_CARD,
+                 font=(PANEL_FONT[0], 11, "bold"), anchor="w").pack(fill="x")
+
+        footer = tk.Frame(panel, bg=PANEL_BG)
+        footer.pack(side="bottom", fill="x", pady=(14, 0))
+        tk.Label(footer, text="可随时对照材料开卷复盘 · Esc 稍后", bg=PANEL_BG, fg=PANEL_MUTED,
+                 font=(PANEL_FONT[0], 9)).pack(side="left")
+        _dialog_button(footer, "立即验收结算", lambda: finish("review"),
+                       primary=True, bold=True, padx=14, pady=6).pack(side="right")
+        _dialog_button(footer, f"按保底直接入账（{fallback_ratio:.0%}）", lambda: finish("fallback"),
+                       padx=12, pady=6).pack(side="right", padx=(0, 8))
+
+        card = tk.Frame(panel, bg=PANEL_CARD, padx=14, pady=12,
+                        highlightthickness=1, highlightbackground=PANEL_BORDER)
+        card.pack(side="top", fill="x")
+        tk.Label(
+            card,
+            text=f"你离开电脑约 {away_minutes:.0f} 分钟（{away_range}），离开前还有一段未结算工时：",
+            bg=PANEL_CARD,
+            fg=PANEL_INK,
+            font=(PANEL_FONT[0], 10, "bold"),
+            wraplength=460,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+        summary_lines = [f"离开前工时：{work_range}，净专注 {work_minutes:.1f} 分钟"]
+        if main_activity:
+            summary_lines.append(f"主要活动：{_one_line(main_activity, 64)}")
+        tk.Label(
+            card,
+            text="\n".join(summary_lines),
+            bg=PANEL_TINT,
+            fg=PANEL_GREEN,
+            font=PANEL_FONT,
+            padx=10,
+            pady=8,
+            wraplength=440,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+        tk.Label(
+            card,
+            text="处理完这段工时后，回来新产生的专注时间会从新区块起算，不会和离开前混在一起。",
+            bg=PANEL_CARD,
+            fg=PANEL_MUTED,
+            font=(PANEL_FONT[0], 9),
+            wraplength=460,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x")
+
+        window.protocol("WM_DELETE_WINDOW", lambda: finish("dismiss"))
+        window.bind("<Escape>", lambda _event: finish("dismiss"))
+        window.update_idletasks()
+        width = max(520, window.winfo_reqwidth())
+        height = max(230, window.winfo_reqheight())
+        window.minsize(width, height)
+        self._center_window(window, width, height)
+        window.deiconify()
+        window.attributes("-topmost", True)
+        window.lift()
+        window.focus_force()
+
     def close_browse_guard(self) -> None:
         if self._browse_window is not None:
             self._browse_window.destroy()
@@ -2057,6 +2354,7 @@ class Desktop:
         self.close_gap_anchor()
         self.on_anchor_closed = None
         self.close_anchor_bar()
+        self.close_long_away_split()
         self.close_browse_guard()
         self.close_quiz_window()
         if self.icon:

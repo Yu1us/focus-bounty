@@ -85,6 +85,8 @@ class Triggers:
     warmup_seconds: float = 180.0
     followup_seconds: float = 150.0
     followup_max_count: int = 3
+    long_away_split_seconds: float = 2700.0
+    long_away_min_seconds: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -303,6 +305,16 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         if "distraction_followup_max" in triggers and triggers["distraction_followup_max"] is not None
         else 3
     )
+    long_away_split = (
+        number(triggers, "long_away_split_minutes", 0, 1440) * 60
+        if "long_away_split_minutes" in triggers and triggers["long_away_split_minutes"] is not None
+        else 2700.0
+    )
+    long_away_min = (
+        number(triggers, "long_away_min_minutes", 0, 1440) * 60
+        if "long_away_min_minutes" in triggers and triggers["long_away_min_minutes"] is not None
+        else 300.0
+    )
     llm = object_value(data["llm"], "llm")
     protocol = string(llm, "api_protocol").casefold()
     if protocol not in {"openai", "anthropic"}:
@@ -371,7 +383,8 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
                  number(triggers, "recall_cooldown_minutes", 0, 1440) * 60,
                  penalty, number(triggers, "recall_penalty_value", 0, 1 if penalty == "ratio" else 1440),
                  max_away_recall, day_start_hour, day_rollover_min,
-                 warmup_seconds, followup_seconds, followup_max_count),
+                 warmup_seconds, followup_seconds, followup_max_count,
+                 long_away_split, long_away_min),
         LLMSettings(protocol, endpoint(llm), header(llm, "api_key") or os.getenv("KIMI_API_KEY", ""),
                     string(llm, "model"), number(llm, "timeout", 0.1, 600),
                     header(llm, "user_agent") if "user_agent" in llm else "",

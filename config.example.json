@@ -65,6 +65,8 @@
     "recall_penalty_value": 5,
     "day_start_hour": 4,
     "day_rollover_min_minutes": 5,
+    "long_away_split_minutes": 45,
+    "long_away_min_minutes": 5,
     "warmup_minutes": 3,
     "distraction_followup_seconds": 150,
     "distraction_followup_max": 3

@@ -21,7 +21,8 @@ from typing import TypeVar
 
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import DEFAULT_CONFIG, Settings, load_config
-from focus import Block, build_block, logical_day, logical_day_start, recall_penalty, split_by_day
+from focus import (Block, LongAwaySplit, build_block, find_long_away_split, logical_day, logical_day_start,
+                   recall_penalty, split_by_day)
 from hotkey import HotkeyListener
 from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, read_focus_state,
                      toggle_focus_step, toggle_focus_step_waiting)
@@ -29,7 +30,7 @@ from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
 from llm_client import FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
-from ui_popup import FOCUS_WRITE_ERROR, BrowseAction, Desktop
+from ui_popup import FOCUS_WRITE_ERROR, BrowseAction, Desktop, LongAwayAction
 from window_control import WindowController, WindowRef
 
 
@@ -131,6 +132,7 @@ class Quiz:
     raw_seconds: float | None = None
     silent_grading: bool = False
     focus: FocusState | None = None
+    away_minutes: float | None = None
 
 
 class App:
@@ -139,6 +141,8 @@ class App:
         self.settings = settings
         self.ledger = ledger
         self.ui = Desktop()
+        if hasattr(self.ui.root, "report_callback_exception"):
+            self.ui.root.report_callback_exception = self._report_tk_exception
         self.llm = LLMClient(settings.llm, offline=offline)
         self.monitoring = monitoring
         self.tracker = AWTracker(settings) if monitoring else None
@@ -171,6 +175,8 @@ class App:
         self.last_distraction_window: WindowRef | None = None
         self.followup: DistractionFollowup | None = None
         self.followup_open = False
+        self.long_away_open = False
+        self.dismissed_long_away_key = ""
         self.leisure_session: LeisureSession | None = None
         self.recent_leisure: LeisureSession | None = None
         self.browse_prompt: BrowsePrompt | None = None
@@ -241,7 +247,12 @@ class App:
             self.ui.stop()
         return self.exit_code
 
+    def _report_tk_exception(self, exc, val, tb) -> None:
+        log.error("界面回调发生未捕获异常", exc_info=(exc, val, tb))
+
     def stop(self) -> None:
+        if self.monitoring and not self.quit:
+            log.info("托盘正在退出")
         self.quit = True
         self.capture_paused.set()
         self.frames.clear()
@@ -326,10 +337,20 @@ class App:
         def failure(error):
             self.polling = False
             message = str(error) if isinstance(error, AWError) else "ActivityWatch 事件读取失败，正在重连"
+            if self.manual:
+                log.warning("手动结算等待 ActivityWatch 失败 | %s", message)
             if message != self.aw_problem:
                 if not self._is_paused() and self.leisure_session is None:
                     self.ui.notify("ActivityWatch", message)
                 self.aw_problem = message
+            if self.manual:
+                title = "今日收工" if self.pending_wrap_up else "立即结算"
+                self.ui.show_busy(
+                    title,
+                    f"{message}，恢复后将自动开始本次结算…",
+                    allow_cancel=True,
+                    on_cancel=self._cancel_manual,
+                )
             self._tracking_status()
             self.latest = None
 
@@ -705,6 +726,73 @@ class App:
         self.next_poll = 0
         self._tracking_status(now=now)
 
+    def _close_long_away_split(self) -> None:
+        self.long_away_open = False
+        if hasattr(self.ui, "close_long_away_split"):
+            self.ui.close_long_away_split()
+
+    def _observe_long_away(self, snapshot: Snapshot) -> bool:
+        triggers = self.settings.triggers
+        if not snapshot.active or triggers.long_away_split_seconds <= 0 or not snapshot.afk_gaps:
+            return False
+        split = find_long_away_split(snapshot.work, snapshot.afk_gaps, self.checkpoint.deduction,
+                                     triggers.long_away_min_seconds)
+        if split is None or split.key == self.dismissed_long_away_key:
+            return False
+        away_minutes = (split.gap_end - split.gap_start) / 60
+        log.info("检测到长离开后返回 | 离开 %.1f 分钟，离开前未结算 %.2f 分钟", away_minutes, split.net_seconds / 60)
+        self._show_long_away_split(split)
+        return True
+
+    def _show_long_away_split(self, split: LongAwaySplit) -> None:
+        self.long_away_open = True
+        away_range = (f"{datetime.fromtimestamp(split.gap_start):%H:%M} – "
+                      f"{datetime.fromtimestamp(split.gap_end):%H:%M}")
+        work_range = (f"{datetime.fromtimestamp(split.block.start):%H:%M} – "
+                      f"{datetime.fromtimestamp(split.block.end):%H:%M}")
+        main_activity = _fallback_topic(split.block.trace)
+        self.ui.show_long_away_split(
+            away_range=away_range,
+            away_minutes=(split.gap_end - split.gap_start) / 60,
+            work_range=work_range,
+            work_minutes=split.net_seconds / 60,
+            main_activity=main_activity,
+            fallback_ratio=self.settings.scoring.fallback_ratio,
+            complete=lambda action: self.actions.put(lambda: self._finish_long_away_split(split, action)),
+        )
+
+    def _finish_long_away_split(self, split: LongAwaySplit, action: LongAwayAction) -> None:
+        self.long_away_open = False
+        if hasattr(self.ui, "close_long_away_split"):
+            self.ui.close_long_away_split()
+        if not self.monitoring or self._is_paused() or self.checkpoint.anchor >= split.gap_end:
+            return
+        away_minutes = (split.gap_end - split.gap_start) / 60
+        if action == "dismiss":
+            self.dismissed_long_away_key = split.key
+            log.info("已暂缓长离开截断提示 | %s", split.key)
+            return
+        if action == "fallback":
+            ratio = self.settings.scoring.fallback_ratio
+            comment = f"长离开前未结算保底入账（离开 {away_minutes:.0f} 分钟）"
+            record_id, credited, cents = self.ledger.save_fallback(
+                split.block, "long_away", ratio, self.checkpoint, next_anchor=split.gap_end, comment=comment
+            )
+            self.checkpoint = replace(self.checkpoint, anchor=split.gap_end, deduction=0)
+            self._clear_followup(close_anchor=True)
+            self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= split.gap_end), maxlen=4)
+            self.latest = None
+            self.next_poll = 0
+            self._tracking_status("区块 0.0 分钟")
+            self.ui.notify(
+                "离开前工时已保底入账",
+                f"#{record_id} 离开前 {split.net_seconds / 60:.1f} 分钟已按 {ratio:.0%} 入账 "
+                f"{credited / 60:.1f} 分钟，奖励 {amount_text(cents)} {self.settings.reward_unit}，已开启新区块。",
+            )
+            return
+        if action == "review":
+            self._start_block(split.block, "long_away", next_anchor=split.gap_end, away_minutes=away_minutes)
+
     def _observe(self, snapshot: Snapshot) -> None:
         self._expire_browse_day(snapshot.now)
         was_in_leisure = self.leisure_session is not None
@@ -722,7 +810,7 @@ class App:
             if not self.ui.modal:
                 self._observe_browse(snapshot, 0.0)
             return
-        if not self.quiz and not self.ui.modal and not self.followup_open and (not leisure or self.manual):
+        if not self.quiz and not self.ui.modal and not self.followup_open and not self.long_away_open and (not leisure or self.manual):
             snapshot = self._rollover_if_needed(snapshot)
             if snapshot.active and self.deferred_notices:
                 notices, self.deferred_notices = self.deferred_notices, []
@@ -734,10 +822,12 @@ class App:
         suffix = " · 等待浏览器扩展" if not snapshot.has_web else ""
         if not self.quiz:
             self._tracking_status(f"区块 {progress / 60:.1f} 分钟{suffix}", snapshot.now)
-        if self.quiz or self.ui.modal or self.followup_open:
+        if self.quiz or self.ui.modal or self.followup_open or self.long_away_open:
             return
         if self.manual:
             self.manual = False
+            log.info("处理手动结算请求 | has_block=%s raw=%.2f 分钟 wrap_up=%s",
+                     bool(block), (block.raw_seconds / 60) if block else 0.0, self.pending_wrap_up)
             if not block:
                 self.ui.close_quiz_window()
                 if self.pending_wrap_up:
@@ -748,6 +838,8 @@ class App:
             self._start_block(block, "manual")
             return
         if self._observe_browse(snapshot, progress) or leisure:
+            return
+        if self._observe_long_away(snapshot):
             return
         triggers = self.settings.triggers
         if snapshot.active and progress >= triggers.focus_seconds:
@@ -941,7 +1033,7 @@ class App:
                                            local_time=f"{datetime.fromtimestamp(time()):%H:%M}",
                                            trace=block.trace if block else None),
             complete,
-            lambda error: complete(str(error) if isinstance(error, LLMError) else "AI 审视请求未完成。"),
+            lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没理出来，请稍后再试。"),
         )
 
     def _intentional_menu_text(self, _item=None) -> str:
@@ -990,6 +1082,8 @@ class App:
             self._close_browse()
         if self.followup_open:
             self._clear_followup(close_anchor=True)
+        if self.long_away_open:
+            self._close_long_away_split()
         self._manual_settlement(wrap_up=False)
 
     def _wrap_up_menu_text(self, _item=None) -> str:
@@ -1002,6 +1096,7 @@ class App:
     def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
         self.ui.close_gap_anchor()
         self._clear_followup(close_anchor=True)
+        self._close_long_away_split()
         self.pending_wrap_up = False
         now = time()
         resume_at = self._next_day_boundary(now)
@@ -1023,6 +1118,7 @@ class App:
 
     def _resume_tracking(self, *, automatic: bool = False) -> None:
         self._clear_followup(close_anchor=True)
+        self._close_long_away_split()
         now = time()
         new_anchor = (
             max(self.checkpoint.anchor, self.checkpoint.paused_until)
@@ -1067,21 +1163,30 @@ class App:
             return
         if self.followup_open:
             self._clear_followup(close_anchor=True)
+        if self.long_away_open:
+            self._close_long_away_split()
         self.pending_wrap_up = True
         self.ui.refresh_menu()
         self._manual_settlement(wrap_up=True)
 
     def _cancel_manual(self) -> None:
+        log.info("已取消手动结算请求 | wrap_up=%s", self.pending_wrap_up)
         self.manual = False
         if self.pending_wrap_up:
             self.pending_wrap_up = False
             self.ui.refresh_menu()
 
     def _manual_settlement(self, *, wrap_up: bool = False) -> None:
+        title = "今日收工" if wrap_up else "立即结算"
+        log.info("收到手动结算请求 | title=%s paused=%s quiz=%s manual=%s modal=%s polling=%s aw_problem=%s",
+                 title, self._is_paused(), bool(self.quiz), self.manual, self.ui.modal, self.polling,
+                 bool(self.aw_problem))
         if self._is_paused() and not wrap_up:
             self.ui.notify("今日已收工", f"当前处于今日收工状态（{self._resume_label()} 自动恢复），如需重新计时请先点击「恢复计时」。")
             return
-        title = "今日收工" if wrap_up else "立即结算"
+        if self.ui.modal:
+            self.ui.notify(title, "请先关闭当前弹窗，再进行结算。")
+            return
         if self.quiz or self.manual:
             if not self.ui.focus_quiz_window():
                 if self.quiz:
@@ -1108,26 +1213,33 @@ class App:
         if self.monitoring and not self.polling:
             self._poll()
 
-    def _start_block(self, block: Block, trigger: str) -> None:
+    def _start_block(self, block: Block, trigger: str, *, next_anchor: float | None = None,
+                     away_minutes: float | None = None) -> None:
         self._clear_followup(close_anchor=True)
+        self._close_long_away_split()
         frames = self._frames_for(block.start, block.end, 3)
-        record_id = self.ledger.save_pending(block, trigger, self.checkpoint)
-        self.checkpoint = replace(self.checkpoint, anchor=block.end, deduction=0)
+        target_anchor = block.end if next_anchor is None else next_anchor
+        record_id = self.ledger.save_pending(block, trigger, self.checkpoint, next_anchor=target_anchor)
+        self.checkpoint = replace(self.checkpoint, anchor=target_anchor, deduction=0)
         self.latest = None
+        log.info("开始区块复盘 | #%d trigger=%s 原始 %.2f 分钟，锚点推进至 %s",
+                 record_id, trigger, block.raw_seconds / 60, datetime.fromtimestamp(target_anchor).strftime("%H:%M:%S"))
         self._start_quiz(
             Quiz(
-                "专注区块验收",
+                "离开前工时复盘" if trigger == "long_away" else "专注区块复盘",
                 block.trace,
                 record_id=record_id,
-                show_loading=(trigger == "manual"),
+                show_loading=(trigger in {"manual", "long_away"}),
                 started_at=block.start,
                 ended_at=block.end,
                 raw_seconds=block.raw_seconds,
+                away_minutes=away_minutes,
             ),
             frames,
         )
 
-    def _quiz_hint(self, recall: bool, frame_count: int, recall_trigger: str = "") -> str:
+    def _quiz_hint(self, recall: bool, frame_count: int, recall_trigger: str = "",
+                   away_minutes: float | None = None) -> str:
         skip_reason = self.capture.last_skip if self.capture else ""
         if recall and recall_trigger == "distraction":
             source = f"{frame_count} 张截图 + 工作轨迹" if frame_count else "仅工作轨迹"
@@ -1135,10 +1247,15 @@ class App:
         if recall:
             source = f"{frame_count} 张截图 + 工作轨迹" if frame_count else "仅工作轨迹"
             return f"依据：{source} · 一两句话接回打断前的思路和下一步即可"
+        open_book = (
+            f"离开约 {away_minutes:.0f} 分钟后开卷复盘（可翻看当时材料用自己的话答）"
+            if away_minutes is not None and away_minutes > 0 else
+            "开卷复盘（可对照材料用自己的话作答）"
+        )
         if frame_count:
-            return f"依据：{frame_count} 张屏幕截图 + 工作轨迹 · 结合刚才的工作内容作答"
+            return f"{open_book} · 依据：{frame_count} 张截图 + 工作轨迹 · 说清核心推进、取舍或卡点即可"
         reason = f"未截到图：{skip_reason}" if skip_reason else "本段未截到图"
-        return f"依据：仅工作轨迹（{reason}）· 简述刚才的具体收获、改动或进展即可"
+        return f"{open_book} · 依据：仅工作轨迹（{reason}）· 说清核心推进、取舍或卡点即可"
 
     def _start_quiz(self, quiz: Quiz, frames: tuple[bytes, ...] = (), hint: str = "") -> None:
         self.quiz = quiz
@@ -1155,7 +1272,8 @@ class App:
             if quiz.record_id is not None:
                 self.ledger.save_questions(quiz.record_id, questions)
             used_frames = len(frames) if frames and self.llm.images_allowed else 0
-            self._show_quiz(quiz, hint or self._quiz_hint(quiz.recall is not None, used_frames, recall_trigger))
+            self._show_quiz(quiz, hint or self._quiz_hint(quiz.recall is not None, used_frames, recall_trigger,
+                                                          away_minutes=quiz.away_minutes))
 
         if quiz.answers:
             self._grade(quiz)
@@ -1168,7 +1286,7 @@ class App:
             self.ui.show_busy(quiz.title, "正在根据最近工作记录生成验收题，请稍候…")
         self._background(
             lambda: self.llm.generate(quiz.trace, frames, quiz.recall is not None, recall_trigger=recall_trigger,
-                                      focus=focus),
+                                      focus=focus, away_minutes=quiz.away_minutes),
             generated,
             lambda error: self._llm_failed(error) if self.quiz is quiz else None,
         )
@@ -1384,6 +1502,7 @@ class App:
             self.capture_paused.set()
         else:
             self.capture_paused.clear()
+            self.next_poll = 0.0
         if not keep_window:
             self.ui.close_quiz_window()
         if not self.monitoring and not keep_running:

@@ -60,6 +60,7 @@ class Snapshot:
     distraction_is_web: bool = False
     leisure_events: list[Span] = field(default_factory=list)
     leisure_since: float | None = None
+    afk_gaps: list[tuple[float, float]] = field(default_factory=list)
 
 
 BROWSER_TITLES = (
@@ -171,6 +172,20 @@ def active_spans(spans: list[Span], afk: list[Event], anchor: float, kind: str) 
     return result
 
 
+def merged_afk_gaps(afk: list[Event], min_duration: float) -> list[tuple[float, float]]:
+    if min_duration <= 0:
+        return []
+    merged: list[tuple[float, float]] = []
+    for event in afk:
+        if event.data.get("status") != "afk" or event.end <= event.start:
+            continue
+        if merged and event.start <= merged[-1][1] + 6:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], event.end))
+        else:
+            merged.append((event.start, event.end))
+    return [(start, end) for start, end in merged if end - start >= min_duration]
+
+
 def distraction_start(spans: list[Span], since: float, *, web_only: bool = False) -> float:
     for span in reversed(spans):
         if (span.end <= since - 1.5 or span.context.kind != "distraction"
@@ -245,6 +260,8 @@ class AWTracker:
         spans = contexts(bounded(raw_windows, lookback, now),
                          {key: bounded(events, lookback, now) for key, events in web.items()}, rules)
         afk_spans = bounded(raw_afk, lookback, now)
+        afk_gaps = ([] if guard_only
+                    else merged_afk_gaps(afk_spans, triggers.long_away_split_seconds))
         work = [] if guard_only else active_spans(spans, afk_spans, anchor, "work")
         leisure_events = active_spans(spans, afk_spans, recent_start, "leisure")
         distraction_trace = [
@@ -254,13 +271,13 @@ class AWTracker:
         ]
         if not raw_windows or not raw_afk:
             return Snapshot(now, work, None, False, False, bool(web), None,
-                            distraction_trace=distraction_trace, leisure_events=leisure_events)
+                            distraction_trace=distraction_trace, leisure_events=leisure_events, afk_gaps=afk_gaps)
         window, afk = raw_windows[-1], raw_afk[-1]
         active = (afk.data.get("status") == "not-afk"
                   and now - afk.end <= self.settings.aw.afk_timeout_seconds + 5)
         if now - window.end > 6:
             return Snapshot(now, work, None, active, False, bool(web), None,
-                            distraction_trace=distraction_trace, leisure_events=leisure_events)
+                            distraction_trace=distraction_trace, leisure_events=leisure_events, afk_gaps=afk_gaps)
 
         browser = rules.browsers.get(basename(str(window.data.get("app", ""))).casefold(), "")
         recent_tabs = web.get(browser, [])
@@ -296,4 +313,4 @@ class AWTracker:
                 recall = ("afk_return", away.start)
         ready = not guard_only and active and now - afk.end <= 15 and current.kind == "work"
         return Snapshot(now, work, current, active, ready, bool(web), recall, distraction_trace,
-                        distraction_since, web_distraction, leisure_events, leisure_since)
+                        distraction_since, web_distraction, leisure_events, leisure_since, afk_gaps)

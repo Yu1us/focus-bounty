@@ -76,6 +76,35 @@ def build_block(work: list[Span], limit: float = float("inf")) -> Block | None:
     return Block(work[0].start, end, total, apps.most_common(1)[0][0], trace[-40:])
 
 
+@dataclass(frozen=True)
+class LongAwaySplit:
+    gap_start: float
+    gap_end: float
+    block: Block
+    net_seconds: float
+
+    @property
+    def key(self) -> str:
+        return f"{self.gap_start:.3f}:{self.gap_end:.3f}"
+
+
+def find_long_away_split(work: list[Span], afk_gaps: list[tuple[float, float]], deduction: float,
+                         min_work_seconds: float) -> LongAwaySplit | None:
+    if not work or not afk_gaps:
+        return None
+    for gap_start, gap_end in reversed(afk_gaps):
+        if gap_end <= gap_start:
+            continue
+        pre_work = [replace(span, end=min(span.end, gap_start)) for span in work if span.start < gap_start]
+        block = build_block(pre_work)
+        if not block:
+            continue
+        net_seconds = max(0.0, block.raw_seconds - deduction)
+        if net_seconds >= min_work_seconds:
+            return LongAwaySplit(gap_start, gap_end, block, net_seconds)
+    return None
+
+
 def recall_penalty(progress: float, triggers: Triggers) -> float:
     deduction = (progress * triggers.penalty_value if triggers.penalty_mode == "ratio"
                  else triggers.penalty_value * 60)

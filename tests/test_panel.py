@@ -435,14 +435,16 @@ class PanelTests(unittest.TestCase):
                 self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(verdict, "今晚验收", ("复现卡顿", "记录结果"))
                 window = self.open_panel()
                 self.assertTrue(self.app.actions.empty())
-                review = self.widget(tk.Button, "AI 审视拆解")
+                review = self.widget(tk.Button, "理一下")
                 review.invoke()
                 self.assertEqual(review.cget("state"), "disabled")
                 self.assertEqual(note.read_text(encoding="utf-8"), source)
 
                 def inspect(modal):
+                    self.assertEqual(modal.title(), "理一下这件事")
                     self.widget(tk.Label, label, window=modal)
-                    self.widget(tk.Label, "复现卡顿", window=modal)
+                    entries = [w for w in self.widgets(modal) if isinstance(w, tk.Entry)]
+                    self.assertEqual([entry.get() for entry in entries], ["复现卡顿", "记录结果"])
                     self.widget(tk.Label, "🎯 修复回放", window=modal)
                     primary = {"do_now": "采纳并写入笔记", "defer": "延后", "drop": "砍掉"}[verdict]
                     self.assertEqual(self.widget(tk.Button, primary, window=modal).cget("bg"), PANEL_GREEN)
@@ -458,27 +460,122 @@ class PanelTests(unittest.TestCase):
                     self.widget(tk.Label, expected)
                 self.ui.close_panel()
 
+    def test_focus_analysis_supports_editing_reordering_toggling_and_adding_steps(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        source = "## 今日待办\n- [ ] 🎯 看学长论文找目标\n  - [x] 收集目录\n"
+        note.write_text(source, encoding="utf-8")
+        self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(
+            "do_now", "午后适合收敛目标", ("选定2篇论文", "精读摘要引言", "汇总局限")
+        )
+        window = self.open_panel()
+        self.widget(tk.Button, "理一下").invoke()
+
+        def inspect(modal):
+            entries = lambda: [w for w in self.widgets(modal) if isinstance(w, tk.Entry)]
+            checks = lambda: [w for w in self.widgets(modal) if isinstance(w, tk.Checkbutton)]
+            row_buttons = lambda text: [w for w in self.widgets(modal) if isinstance(w, tk.Button) and w.cget("text") == text]
+
+            # Edit first step text; pressing Return inside entry must not submit modal
+            first_entry = entries()[0]
+            first_entry.focus_force()
+            first_entry.delete(0, "end")
+            first_entry.insert(0, "先只看今年那篇论文")
+            first_entry.event_generate("<Return>")
+            self.assertTrue(modal.winfo_exists())
+
+            # Uncheck second step ("精读摘要引言")
+            checks()[1].invoke()
+
+            # Move third step ("汇总局限") up above second, then delete second (now at index 2)
+            row_buttons("↑")[2].invoke()
+            self.assertEqual([e.get() for e in entries()], ["先只看今年那篇论文", "汇总局限", "精读摘要引言"])
+            row_buttons("×")[2].invoke()
+            self.assertEqual([e.get() for e in entries()], ["先只看今年那篇论文", "汇总局限"])
+
+            # Add two new steps: one filled, one blank (blank should be ignored)
+            self.widget(tk.Button, "+ 新增子步", window=modal).invoke()
+            entries()[-1].insert(0, "写下1个候选问题")
+            self.widget(tk.Button, "+ 新增子步", window=modal).invoke()
+            entries()[-1].insert(0, "   ")
+
+            # Move new filled step up to first place
+            row_buttons("↑")[2].invoke()
+            row_buttons("↑")[1].invoke()
+            self.assertEqual([e.get() for e in entries()][:3], ["写下1个候选问题", "先只看今年那篇论文", "汇总局限"])
+
+            self.widget(tk.Button, "采纳并写入笔记", window=modal).invoke()
+
+        self.run_dialog(self.run_action, inspect, parent=window)
+        updated = note.read_text(encoding="utf-8")
+        self.assertEqual(
+            updated,
+            "## 今日待办\n"
+            "- [ ] 🎯 看学长论文找目标\n"
+            "  - 必要性：现在做 — 午后适合收敛目标\n"
+            "  - [x] 收集目录\n"
+            "  - [ ] 写下1个候选问题\n"
+            "  - [ ] 先只看今年那篇论文\n"
+            "  - [ ] 汇总局限\n",
+        )
+        self.ui.close_panel()
+
+    def test_focus_analysis_select_all_clear_all_and_empty_steps_adoption(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n", encoding="utf-8")
+        self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(
+            "do_now", "先只记结论", ("复现卡顿", "记录结果")
+        )
+        window = self.open_panel()
+        self.widget(tk.Button, "理一下").invoke()
+
+        def inspect(modal):
+            select_all = self.widget(tk.Button, "全选", window=modal)
+            clear_all = self.widget(tk.Button, "全不选", window=modal)
+            self.assertEqual(select_all.cget("state"), "disabled")
+            self.assertEqual(clear_all.cget("state"), "normal")
+
+            clear_all.invoke()
+            self.assertEqual(select_all.cget("state"), "normal")
+            self.assertEqual(clear_all.cget("state"), "disabled")
+
+            select_all.invoke()
+            self.assertEqual(select_all.cget("state"), "disabled")
+            self.assertEqual(clear_all.cget("state"), "normal")
+
+            # Clear all again and adopt: should still write necessity without steps
+            clear_all.invoke()
+            self.widget(tk.Button, "采纳并写入笔记", window=modal).invoke()
+
+        self.run_dialog(self.run_action, inspect, parent=window)
+        self.assertEqual(
+            note.read_text(encoding="utf-8"),
+            "## 今日待办\n- [ ] 🎯 修复回放\n  - 必要性：现在做 — 先只记结论\n",
+        )
+        self.ui.close_panel()
+
     def test_focus_ai_discards_results_for_closed_or_edited_panel(self):
         settings = self.app.settings.journal
         note = daily_note_path(settings)
         source = "## 今日待办\n- [ ] 🎯 旧焦点\n"
         note.write_text(source, encoding="utf-8")
         self.open_panel()
-        self.widget(tk.Button, "AI 审视拆解").invoke()
+        self.widget(tk.Button, "理一下").invoke()
         self.ui.close_panel()
         self.run_action()
         self.assertEqual(self.ui.root.winfo_children(), [])
         self.assertEqual(note.read_text(encoding="utf-8"), source)
 
         window = self.open_panel()
-        self.widget(tk.Button, "AI 审视拆解").invoke()
+        self.widget(tk.Button, "理一下").invoke()
         note.write_text(source.replace("旧焦点", "Obsidian 重命名"), encoding="utf-8")
         self.run_action()
         self.assertFalse(self.ui.modal)
         self.assertIs(self.ui._panel_window, window)
         self.widget(tk.Label, "🎯 Obsidian 重命名")
         self.widget(tk.Label, "焦点已变化")
-        self.assertEqual(self.widget(tk.Button, "AI 审视拆解").cget("state"), "normal")
+        self.assertEqual(self.widget(tk.Button, "理一下").cget("state"), "normal")
 
     def test_regular_quiz_focus_result_marks_step_and_completes_in_place(self):
         settings = self.app.settings.journal
