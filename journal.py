@@ -95,6 +95,18 @@ def daily_note_path(settings: JournalSettings, when: datetime | None = None) -> 
     return settings.directory / stamp.strftime(settings.filename_format)
 
 
+def read_daily_context_excerpt(settings: JournalSettings, when: datetime | None = None, *, limit: int = 1000) -> str:
+    path = daily_note_path(settings, when)
+    if path is None or limit <= 0:
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return ""
+    body = "\n".join(lines[_frontmatter_end(lines):]).strip()
+    return re.sub(r"\n(?:[ \t]*\n)+", "\n\n", body)[:limit].rstrip()
+
+
 def _heading_level(heading: str) -> int:
     match = HEADING_RE.match(heading.strip())
     return len(match.group(1)) if match else 2
@@ -109,17 +121,20 @@ def _format_answer_lines(label: str, text: str) -> list[str]:
     return result
 
 
+def _frontmatter_end(lines: list[str]) -> int:
+    if not lines or lines[0].lstrip("\ufeff").rstrip() != "---":
+        return 0
+    return next((index + 1 for index in range(1, len(lines)) if lines[index].rstrip() in {"---", "..."}), 0)
+
+
 def _markdown_lines(lines: list[str]) -> tuple[list[tuple[int, str]], int, set[int]]:
-    offset = 0
-    if lines and lines[0].lstrip("\ufeff").rstrip() == "---":
-        offset = next((index + 1 for index in range(1, len(lines)) if lines[index].rstrip() in {"---", "..."}), 0)
     markdown: list[tuple[int, str]] = []
     open_list_fences: set[int] = set()
     fence = ""
     fence_base = list_indent = 0
     list_at = 0
     end = len(lines)
-    for index in range(offset, len(lines)):
+    for index in range(_frontmatter_end(lines), len(lines)):
         line = lines[index].lstrip("\ufeff").rstrip("\r\n")
         indent_text = line[:len(line) - len(line.lstrip(" \t"))]
         indent = len(indent_text.expandtabs(4))

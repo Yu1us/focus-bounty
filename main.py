@@ -24,13 +24,13 @@ from config import DEFAULT_CONFIG, Settings, load_config
 from focus import (Block, LongAwaySplit, build_block, find_long_away_split, logical_day, logical_day_start,
                    recall_penalty, split_by_day)
 from hotkey import HotkeyListener
-from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, read_focus_state,
-                     toggle_focus_step, toggle_focus_step_waiting)
+from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, read_daily_context_excerpt,
+                     read_focus_state, toggle_focus_step, toggle_focus_step_waiting)
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
-from llm_client import FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
+from llm_client import NOISE_TITLES, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
-from ui_popup import FOCUS_WRITE_ERROR, BrowseAction, Desktop, LongAwayAction
+from ui_popup import FOCUS_WRITE_ERROR, TITLE, BrowseAction, Desktop, FocusRefinement, LongAwayAction
 from window_control import WindowController, WindowRef
 
 
@@ -188,14 +188,17 @@ class App:
         self.timer: str | None = None
 
     def _background(self, task: Callable[[], T], complete: Callable[[T], None],
-                    failure: Callable[[Exception], None]) -> None:
+                    failure: Callable[[Exception], None], *,
+                    dispatch: Callable[[Callable[[], None]], None] | None = None) -> None:
+        post = self.actions.put if dispatch is None else dispatch
+
         def run():
             try:
                 result = task()
             except Exception as exc:
-                self.actions.put(lambda error=exc: failure(error))
+                post(lambda error=exc: failure(error))
                 return
-            self.actions.put(lambda: complete(result))
+            post(lambda: complete(result))
 
         Thread(target=run, daemon=True).start()
 
@@ -1022,18 +1025,38 @@ class App:
             self._sync_gap_anchor()
         return path is not None
 
-    def _analyze_focus(self, state: FocusState, complete: Callable[[FocusAnalysis | str], None]) -> None:
+    def _analyze_focus(self, state: FocusState, complete: Callable[[FocusAnalysis | str], None],
+                       refinement: FocusRefinement | None = None) -> None:
         focus = state.current
         if focus is None:
             return
-        block = build_block(self.latest.work) if self.latest is not None else None
+        now = time()
+        local_time = datetime.fromtimestamp(now)
+        latest = self.latest
+        block = build_block(latest.work) if latest is not None else None
+        current = (latest.current if latest is not None and 0 <= now - latest.now <= self.settings.poll_seconds * 2
+                   else None)
+        current_window = None
+        if current is not None and current.app.casefold() not in self.settings.rules.excluded_apps:
+            if current.browser and current.url:
+                current_window = {"app": current.app, "title": current.page_title or current.title, "url": current.url}
+            if not current.browser:
+                title = current.title.strip()
+                if title and title.casefold() not in NOISE_TITLES and title not in {"快捷面板", "理一下这件事", TITLE}:
+                    current_window = {"app": current.app, "title": title}
         others = [item.title for item in state.open_todos if item != focus]
+        journal = self.settings.journal
+        analyze = self.llm.analyze_focus
+        details = refinement or FocusRefinement("", (), ())
         self._background(
-            lambda: self.llm.analyze_focus(focus.title, [(step.text, step.done) for step in focus.steps], others,
-                                           local_time=f"{datetime.fromtimestamp(time()):%H:%M}",
-                                           trace=block.trace if block else None),
+            lambda: analyze(focus.title, [(step.text, step.done) for step in focus.steps], others,
+                            local_time=f"{local_time:%H:%M}", trace=block.trace if block else None,
+                            current_window=current_window, daily_note=read_daily_context_excerpt(journal, local_time),
+                            user_note=details.feedback, kept_steps=details.kept_steps,
+                            discarded_steps=details.discarded_steps),
             complete,
             lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没理出来，请稍后再试。"),
+            dispatch=None if refinement is None else lambda callback: callback(),
         )
 
     def _intentional_menu_text(self, _item=None) -> str:

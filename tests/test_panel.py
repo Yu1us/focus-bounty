@@ -3,6 +3,7 @@ from ctypes import WinDLL, byref, c_void_p, wintypes as w
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+import gc
 import json
 import os
 from pathlib import Path
@@ -17,16 +18,16 @@ from uuid import uuid4
 
 import pystray
 
-from aw_tracker import Context, Snapshot, Span
+from aw_tracker import Context, Event, Snapshot, Span, classify
 from config import JournalSettings, PanelSettings, ROOT, load_config, parse_hotkey
 from focus import build_block
 from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyListener
 from journal import daily_note_path, read_focus_state, read_open_todos
 from ledger import Ledger
-from llm_client import FocusAnalysis, Grade
+from llm_client import FocusAnalysis, Grade, LLMError
 from main import App, Quiz, Recall
 from screen_capture import native
-from ui_popup import PANEL_GREEN, WS_EX_NOACTIVATE, WS_EX_TOPMOST
+from ui_popup import PANEL_BG, PANEL_BORDER, PANEL_CARD, PANEL_GREEN, WS_EX_NOACTIVATE, WS_EX_TOPMOST
 
 
 EXAMPLE = ROOT / "config.example.json"
@@ -147,6 +148,7 @@ class PanelTests(unittest.TestCase):
         self.app = App(settings, self.ledger, monitoring=True, offline=True)
         self.app.next_poll = float("inf")
         self.ui = self.app.ui
+        self.addCleanup(gc.collect)
         self.addCleanup(self.ui.stop)
 
     def open_panel(self):
@@ -424,15 +426,31 @@ class PanelTests(unittest.TestCase):
         settings = self.app.settings.journal
         note = daily_note_path(settings)
         source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 查日志\n- [ ] 其他\n"
-        for verdict, label, choice, expected in (
-            ("do_now", "现在做", "忽略", source),
-            ("do_now", "现在做", "采纳并写入笔记", "必要性：现在做 — 今晚验收"),
-            ("defer", "建议延后", "延后", "- [ ] 修复回放"),
-            ("drop", "可砍掉", "砍掉", "- [-] 修复回放"),
+        rules = replace(self.app.settings.rules, excluded_domains=frozenset({"private.arxiv.org"}))
+        self.app.settings = replace(self.app.settings, rules=rules)
+        browser = {"app": "chrome.exe", "title": "论文 - Google Chrome"}
+        url = "https://arxiv.org/abs/2601.12345"
+        tab = Event(0, 1, {"title": "论文", "url": url + "?token=hidden#section", "incognito": False})
+        for verdict, label, choice, expected, current, expected_window in (
+            ("do_now", "现在做", "忽略", source, classify(browser, rules, tab),
+             {"app": "chrome.exe", "title": "论文", "url": url}),
+            ("do_now", "现在做", "采纳并写入笔记", "必要性：现在做 — 今晚验收",
+             Context("WeChat.EXE", "私人聊天", "neutral"), None),
+            ("defer", "建议延后", "延后", "- [ ] 修复回放",
+             classify(browser, rules, replace(tab, data=tab.data | {"url": "https://private.arxiv.org/draft"})), None),
+            ("drop", "可砍掉", "砍掉", "- [-] 修复回放",
+             classify(browser, rules, replace(tab, data=tab.data | {"incognito": True})), None),
         ):
             with self.subTest(verdict=verdict, choice=choice):
                 note.write_text(source, encoding="utf-8")
-                self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(verdict, "今晚验收", ("复现卡顿", "记录结果"))
+                self.app.latest = Snapshot(time(), [], current, True, False, True, None)
+                requests = Queue()
+
+                def analyze(*args, current_window, **kwargs):
+                    requests.put(current_window)
+                    return FocusAnalysis(verdict, "今晚验收", ("复现卡顿", "记录结果"))
+
+                self.app.llm.analyze_focus = analyze
                 window = self.open_panel()
                 self.assertTrue(self.app.actions.empty())
                 review = self.widget(tk.Button, "理一下")
@@ -442,14 +460,22 @@ class PanelTests(unittest.TestCase):
 
                 def inspect(modal):
                     self.assertEqual(modal.title(), "理一下这件事")
+                    self.assertEqual(requests.get_nowait(), expected_window)
                     self.widget(tk.Label, label, window=modal)
-                    entries = [w for w in self.widgets(modal) if isinstance(w, tk.Entry)]
-                    self.assertEqual([entry.get() for entry in entries], ["复现卡顿", "记录结果"])
+                    widgets = list(self.widgets(modal))
+                    entries = [w for w in widgets if isinstance(w, tk.Entry)]
+                    self.assertEqual([entry.get() for entry in entries[:-1]], ["复现卡顿", "记录结果"])
+                    self.assertTrue(entries[-1].get().startswith("补充一句背景或纠偏"))
+                    self.assertFalse(any(isinstance(w, tk.Checkbutton) for w in widgets))
+                    self.assertFalse(any(isinstance(w, tk.Button) and w.cget("text") in {"↑", "↓", "全选", "全不选"}
+                                         for w in widgets))
                     self.widget(tk.Label, "🎯 修复回放", window=modal)
                     primary = {"do_now": "采纳并写入笔记", "defer": "延后", "drop": "砍掉"}[verdict]
                     self.assertEqual(self.widget(tk.Button, primary, window=modal).cget("bg"), PANEL_GREEN)
                     self.assertEqual(note.read_text(encoding="utf-8"), source)
-                    self.widget(tk.Button, choice, window=modal).invoke()
+                    button = self.widget(tk.Button, choice, window=modal)
+                    button.focus_force()
+                    button.event_generate("<Return>")
 
                 self.run_dialog(self.run_action, inspect, parent=window)
                 updated = note.read_text(encoding="utf-8")
@@ -463,96 +489,137 @@ class PanelTests(unittest.TestCase):
     def test_focus_analysis_supports_editing_reordering_toggling_and_adding_steps(self):
         settings = self.app.settings.journal
         note = daily_note_path(settings)
-        source = "## 今日待办\n- [ ] 🎯 看学长论文找目标\n  - [x] 收集目录\n"
+        source = "---\nstatus: draft\n---\n## 今日待办\n- [ ] 🎯 看学长论文找目标\n  - [x] 收集目录\n"
         note.write_text(source, encoding="utf-8")
-        self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(
-            "do_now", "午后适合收敛目标", ("选定2篇论文", "精读摘要引言", "汇总局限")
-        )
+        requests = Queue()
+        current = Context("Obsidian.exe", "实验日志", "work")
+        now = time()
+        self.app.latest = Snapshot(now, [Span(now - 90, now, current)], current, True, False, False, None)
+
+        def analyze(*args, **kwargs):
+            requests.put(kwargs)
+            if not kwargs["user_note"]:
+                return FocusAnalysis("do_now", "午后适合收敛目标", ("选定2篇论文", "精读摘要引言", "汇总局限"))
+            if kwargs["user_note"] == "只有一篇":
+                raise LLMError("暂时无法重理")
+            return FocusAnalysis("defer", "等拿到实验配置再做", ("标出实验参数", "对照原文"))
+
+        self.app.llm.analyze_focus = analyze
         window = self.open_panel()
         self.widget(tk.Button, "理一下").invoke()
 
-        def inspect(modal):
-            entries = lambda: [w for w in self.widgets(modal) if isinstance(w, tk.Entry)]
-            checks = lambda: [w for w in self.widgets(modal) if isinstance(w, tk.Checkbutton)]
-            row_buttons = lambda text: [w for w in self.widgets(modal) if isinstance(w, tk.Button) and w.cget("text") == text]
+        def steps(modal):
+            return [w for w in self.widgets(modal) if isinstance(w, tk.Entry)][:-1]
 
-            # Edit first step text; pressing Return inside entry must not submit modal
-            first_entry = entries()[0]
-            first_entry.focus_force()
-            first_entry.delete(0, "end")
-            first_entry.insert(0, "先只看今年那篇论文")
-            first_entry.event_generate("<Return>")
+        def inspect(modal):
+            initial = requests.get_nowait()
+            self.assertEqual(initial["current_window"], {"app": current.app, "title": current.title})
+            self.assertEqual(initial["daily_note"], source.split("---\n")[-1].strip())
+            self.assertEqual(initial["trace"][0]["title"], current.title)
+            first, second, third = steps(modal)
+            first.focus_force()
+            first.delete(0, "end")
+            first.insert(0, "先打开今年那篇论文")
+            first.event_generate("<Return>")
             self.assertTrue(modal.winfo_exists())
 
-            # Uncheck second step ("精读摘要引言")
-            checks()[1].invoke()
+            first.event_generate("<Down>")
+            self.assertIs(modal.focus_get(), second)
+            stripe_area = next(w for w in second.master.winfo_children() if w.cget("cursor") == "hand2")
+            stripe_area.event_generate("<Button-1>")
+            self.assertEqual((second.cget("bg"), stripe_area.winfo_children()[0].cget("bg")), (PANEL_BG, PANEL_BORDER))
+            second.event_generate("<Control-space>")
+            self.assertEqual(second.cget("bg"), PANEL_CARD)
+            second.event_generate("<Control-space>")
+            second.event_generate("<Down>")
+            third.event_generate("<Alt-Up>")
+            self.assertEqual(steps(modal), [first, third, second])
+            self.assertIs(modal.focus_get(), third)
+            third.event_generate("<Alt-Down>")
+            self.assertEqual(steps(modal), [first, second, third])
+            third.event_generate("<Control-Up>")
+            self.assertEqual(steps(modal), [first, third, second])
 
-            # Move third step ("汇总局限") up above second, then delete second (now at index 2)
-            row_buttons("↑")[2].invoke()
-            self.assertEqual([e.get() for e in entries()], ["先只看今年那篇论文", "汇总局限", "精读摘要引言"])
-            row_buttons("×")[2].invoke()
-            self.assertEqual([e.get() for e in entries()], ["先只看今年那篇论文", "汇总局限"])
+            delete = self.widget(tk.Button, "×", window=third.master)
+            self.assertFalse(delete.winfo_ismapped())
+            # Tk's grab filters synthetic pointer crossings on the hidden desktop.
+            modal.grab_release()
+            third.event_generate("<Enter>")
+            modal.update_idletasks()
+            third.event_generate("<Leave>", rootx=delete.winfo_rootx() + 2, rooty=delete.winfo_rooty() + 2)
+            self.assertTrue(delete.winfo_ismapped())
+            third.event_generate("<Leave>", rootx=third.master.winfo_rootx() - 1, rooty=third.winfo_rooty())
+            self.assertFalse(delete.winfo_ismapped())
+            third.event_generate("<Enter>")
+            modal.update_idletasks()
+            modal.grab_set()
+            delete.invoke()
+            add = self.widget(tk.Button, "+ 新增子步", window=modal)
+            add.invoke()
+            added = steps(modal)[-1]
+            added.insert(0, "标出能复现的设置")
+            added.event_generate("<Alt-Up>")
+            added.event_generate("<Alt-Up>")
+            add.invoke()
+            steps(modal)[-1].insert(0, "   ")
 
-            # Add two new steps: one filled, one blank (blank should be ignored)
-            self.widget(tk.Button, "+ 新增子步", window=modal).invoke()
-            entries()[-1].insert(0, "写下1个候选问题")
-            self.widget(tk.Button, "+ 新增子步", window=modal).invoke()
-            entries()[-1].insert(0, "   ")
+            feedback = [w for w in self.widgets(modal) if isinstance(w, tk.Entry)][-1]
+            feedback.focus_force()
+            modal.update()
+            self.assertEqual(feedback.get(), "")
+            refine = self.widget(tk.Button, "重理", window=modal)
+            adopt = self.widget(tk.Button, "采纳并写入笔记", window=modal)
+            self.app.latest = replace(self.app.latest, current=Context("pythonw.exe", "快捷面板", "neutral"))
+            for text, trigger in (("只有一篇", lambda: feedback.event_generate("<Return>")),
+                                  ("只有一篇，想找实验切入点", refine.invoke)):
+                feedback.delete(0, "end")
+                feedback.insert(0, text)
+                trigger()
+                self.assertEqual((refine.cget("state"), adopt.cget("state")), ("disabled", "disabled"))
+                self.widget(tk.Label, "正在重理", window=modal)
+                request = requests.get(timeout=2)
+                self.assertIsNone(request["current_window"])
+                self.assertEqual((request["user_note"], request["kept_steps"], request["discarded_steps"]),
+                                 (text, ("标出能复现的设置", "先打开今年那篇论文"), ("精读摘要引言",)))
+                self.wait_for_tk(120)
+                if text == "只有一篇":
+                    self.widget(tk.Label, "暂时无法重理", window=modal)
+                    self.assertEqual(feedback.get(), text)
+                    self.assertEqual(steps(modal)[:3], [added, first, second])
 
-            # Move new filled step up to first place
-            row_buttons("↑")[2].invoke()
-            row_buttons("↑")[1].invoke()
-            self.assertEqual([e.get() for e in entries()][:3], ["写下1个候选问题", "先只看今年那篇论文", "汇总局限"])
-
+            self.widget(tk.Label, "建议延后", window=modal)
+            self.widget(tk.Label, "等拿到实验配置再做", window=modal)
+            self.assertEqual(self.widget(tk.Button, "延后", window=modal).cget("bg"), PANEL_GREEN)
+            edited, blank = steps(modal)
+            self.assertEqual([edited.get(), blank.get()], ["标出实验参数", "对照原文"])
+            self.assertEqual(feedback.get(), "")
+            edited.delete(0, "end")
+            edited.insert(0, "标出原文的实验参数")
+            blank.delete(0, "end")
             self.widget(tk.Button, "采纳并写入笔记", window=modal).invoke()
 
         self.run_dialog(self.run_action, inspect, parent=window)
-        updated = note.read_text(encoding="utf-8")
-        self.assertEqual(
-            updated,
-            "## 今日待办\n"
-            "- [ ] 🎯 看学长论文找目标\n"
-            "  - 必要性：现在做 — 午后适合收敛目标\n"
-            "  - [x] 收集目录\n"
-            "  - [ ] 写下1个候选问题\n"
-            "  - [ ] 先只看今年那篇论文\n"
-            "  - [ ] 汇总局限\n",
-        )
-        self.ui.close_panel()
+        self.assertEqual(note.read_text(encoding="utf-8"),
+                         source.replace("  - [x]", "  - 必要性：建议延后 — 等拿到实验配置再做\n  - [x]")
+                         + "  - [ ] 标出原文的实验参数\n")
 
-    def test_focus_analysis_select_all_clear_all_and_empty_steps_adoption(self):
-        settings = self.app.settings.journal
-        note = daily_note_path(settings)
-        note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n", encoding="utf-8")
-        self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(
-            "do_now", "先只记结论", ("复现卡顿", "记录结果")
-        )
+        self.ui.close_panel()
+        while not self.app.actions.empty():
+            self.run_action()
+        self.app.latest = replace(self.app.latest, now=now - self.app.settings.poll_seconds * 3, current=current)
         window = self.open_panel()
         self.widget(tk.Button, "理一下").invoke()
 
-        def inspect(modal):
-            select_all = self.widget(tk.Button, "全选", window=modal)
-            clear_all = self.widget(tk.Button, "全不选", window=modal)
-            self.assertEqual(select_all.cget("state"), "disabled")
-            self.assertEqual(clear_all.cget("state"), "normal")
-
-            clear_all.invoke()
-            self.assertEqual(select_all.cget("state"), "normal")
-            self.assertEqual(clear_all.cget("state"), "disabled")
-
-            select_all.invoke()
-            self.assertEqual(select_all.cget("state"), "disabled")
-            self.assertEqual(clear_all.cget("state"), "normal")
-
-            # Clear all again and adopt: should still write necessity without steps
-            clear_all.invoke()
+        def adopt_empty(modal):
+            self.assertIsNone(requests.get_nowait()["current_window"])
+            for entry in steps(modal):
+                entry.delete(0, "end")
             self.widget(tk.Button, "采纳并写入笔记", window=modal).invoke()
 
-        self.run_dialog(self.run_action, inspect, parent=window)
-        self.assertEqual(
-            note.read_text(encoding="utf-8"),
-            "## 今日待办\n- [ ] 🎯 修复回放\n  - 必要性：现在做 — 先只记结论\n",
-        )
+        self.run_dialog(self.run_action, adopt_empty, parent=window)
+        self.assertEqual(note.read_text(encoding="utf-8"),
+                         source.replace("  - [x]", "  - 必要性：现在做 — 午后适合收敛目标\n  - [x]")
+                         + "  - [ ] 标出原文的实验参数\n")
         self.ui.close_panel()
 
     def test_focus_ai_discards_results_for_closed_or_edited_panel(self):
