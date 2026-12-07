@@ -171,9 +171,6 @@ class StubDesktop:
     def close_browse_guard(self):
         pass
 
-    def close_anchor_bar(self):
-        pass
-
     def update_gap_anchor(self, *args, **kwargs):
         pass
 

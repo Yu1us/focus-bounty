@@ -2,22 +2,23 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from ctypes import WinDLL, byref, c_long
 from ctypes import wintypes as w
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 from queue import SimpleQueue
 from threading import Thread
+from time import monotonic
 import tkinter as tk
 from tkinter import ttk
-from typing import Literal
+from typing import Literal, TypeVar
 
 from PIL import Image, ImageDraw, ImageTk
 import pystray
 
-from config import JournalSettings
-from journal import (FocusState, TodoItem, append_focus_step, append_todo, apply_focus_analysis, complete_focus,
-                     complete_todo, defer_focus, drop_focus, read_focus_state, set_focus, toggle_focus_step,
+from config import BrowseGuardSettings, JournalSettings
+from journal import (FocusState, TodoItem, append_focus_step, append_focus_steps, append_todo, apply_focus_analysis,
+                     complete_focus, complete_todo, defer_focus, drop_focus, read_focus_state, set_focus, toggle_focus_step,
                      toggle_focus_step_waiting, toggle_todo_lightweight)
 from ledger import amount_text
 from llm_client import FocusAnalysis, Grade, Question
@@ -29,7 +30,9 @@ BrowseAction = Literal["continue", "finish", "mute", "dismiss"]
 LongAwayAction = Literal["review", "fallback", "dismiss"]
 PanelAction = tuple[str | Callable[[], str], Callable[[], None]]
 FocusDecision = Literal["adopt", "defer", "drop"]
+_FocusDraft = TypeVar("_FocusDraft", FocusAnalysis, tuple[str, ...])
 TITLE = "工作记账助手"
+BROWSE_TITLE = "刷网页提醒"
 PANEL_BG, PANEL_GREEN, PANEL_MUTED, PANEL_CARD = "#f4f8f6", "#174b41", "#4b655b", "#ffffff"
 PANEL_INK = "#132621"
 PANEL_GREEN_HOVER = "#205f52"
@@ -41,6 +44,7 @@ PANEL_SUBTITLE = "#d0e7dd"
 PANEL_ERROR = "#a13525"
 PANEL_FONT = ("Microsoft YaHei UI", 10)
 FOCUS_COLORS = {"现在做": PANEL_GREEN, "建议延后": "#78602d", "可砍掉": PANEL_ERROR}
+FOCUS_STEP_DONE = "#8ba198"
 FOCUS_WRITE_ERROR = "焦点已变化，或笔记写入失败。"
 SPI_GETWORKAREA = 0x0030
 GWL_EXSTYLE = -20
@@ -55,6 +59,13 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+
+
+@dataclass(frozen=True)
+class BrowseStatus:
+    plan: str
+    note: str
+    muted_until: str
 
 
 @dataclass(frozen=True)
@@ -189,8 +200,58 @@ def _dialog_button(parent: tk.Frame, text: str, command: Callable[[], None], *, 
                        activebackground=active_bg, activeforeground=hover_fg,
                        disabledforeground=PANEL_MUTED, relief="flat", padx=padx, pady=pady, takefocus=True,
                        highlightthickness=1, highlightbackground=border, highlightcolor=PANEL_GREEN, cursor="hand2")
-    _bind_hover(widget, bg=bg, hover_bg=hover_bg, fg=fg, hover_fg=hover_fg, border=border, hover_border=hover_border)
+    _bind_hover(widget, bg=bg, hover_bg=hover_bg, fg=fg if fg != hover_fg else None, hover_fg=hover_fg,
+                border=border, hover_border=hover_border)
     return widget
+
+
+def _browse_duration_picker(parent: tk.Frame, durations: tuple[int, ...]) -> tuple[tk.Frame, Callable[[], int]]:
+    selected = 0
+    small_font = (PANEL_FONT[0], 9)
+    small_bold = (*small_font, "bold")
+    track_bg = "#e1ede8"
+    track = tk.Frame(parent, bg=track_bg, padx=2, pady=2, highlightthickness=1, highlightbackground=PANEL_BORDER)
+    if len(durations) <= 5:
+        buttons = []
+
+        def select(index: int) -> None:
+            nonlocal selected
+            selected = index
+            for pos, btn in enumerate(buttons):
+                active = pos == selected
+                btn.configure(bg=PANEL_CARD if active else track_bg, fg=PANEL_GREEN if active else PANEL_MUTED,
+                              font=small_bold if active else small_font,
+                              highlightbackground=PANEL_BORDER_STRONG if active else track_bg)
+
+        for index, minutes in enumerate(durations):
+            pill = tk.Button(track, text=f"{minutes}分", command=lambda i=index: select(i), bg=track_bg, fg=PANEL_MUTED,
+                             activebackground=PANEL_CARD, activeforeground=PANEL_GREEN, font=small_font,
+                             relief="flat", borderwidth=0, padx=9, pady=4, takefocus=True,
+                             highlightthickness=0, cursor="hand2")
+            pill.pack(side="left", padx=1)
+            _bind_hover(pill, bg=track_bg, hover_bg="#eef6f2", fg=PANEL_MUTED, hover_fg=PANEL_GREEN,
+                        active=lambda i=index: selected == i)
+            buttons.append(pill)
+        select(0)
+        return track, lambda: durations[selected]
+
+    value = tk.StringVar(master=track, value=f"{durations[0]} 分钟")
+    menu_btn = tk.Menubutton(track, textvariable=value, bg=PANEL_CARD, fg=PANEL_GREEN,
+                             activebackground=PANEL_TINT_HOVER, activeforeground=PANEL_GREEN,
+                             font=small_bold, relief="flat", padx=10, pady=4, cursor="hand2", indicatoron=True)
+    menu = tk.Menu(menu_btn, tearoff=False, bg=PANEL_CARD, fg=PANEL_INK,
+                   activebackground=PANEL_TINT, activeforeground=PANEL_GREEN, font=small_font)
+
+    def select(index: int) -> None:
+        nonlocal selected
+        selected = index
+        value.set(f"{durations[index]} 分钟")
+
+    for index, minutes in enumerate(durations):
+        menu.add_command(label=f"{minutes} 分钟", command=lambda i=index: select(i))
+    menu_btn.configure(menu=menu)
+    menu_btn.pack(side="left")
+    return track, lambda: durations[selected]
 
 
 def _text_box(parent: tk.Widget, *, height: int = 4, width: int = 40, font=PANEL_FONT,
@@ -236,15 +297,12 @@ class Desktop:
         self._panel_refresh_timer: str | None = None
         self._quiz_window: tk.Toplevel | None = None
         self._browse_window: tk.Toplevel | None = None
+        self._browse_manager_window: tk.Toplevel | None = None
+        self._browse_manager_timer: str | None = None
         self._long_away_window: tk.Toplevel | None = None
         self._quiz_mode: str = ""
         self._busy_timer: str | None = None
         self._busy_bar: ttk.Progressbar | None = None
-        self._anchor_window: tk.Toplevel | None = None
-        self._anchor_timer: str | None = None
-        self._anchor_status_var: tk.StringVar | None = None
-        self._anchor_status_label: tk.Label | None = None
-        self.on_anchor_closed: Callable[[], None] | None = None
         self._gap_window: tk.Toplevel | None = None
         self._gap_position: tuple[int, int] | None = None
         self._gap_signature: tuple[str, tuple[str, ...], str, tuple[str, ...]] | None = None
@@ -594,16 +652,80 @@ class Desktop:
             self._wait_dialog(window, body, buttons[0], submit, min_body_width=wrap, max_body_height=360)
         return chosen
 
+    def _prompt_steps_source(self, focus: TodoItem) -> str | None:
+        source = None
+        with self._modal_dialog("从文本整理步骤", keep_panel=True, min_width=520) as (window, _, body, footer, wrap):
+            tk.Label(body, text=f"🎯 {focus.title}", fg=PANEL_GREEN, bg=PANEL_CARD,
+                     font=(PANEL_FONT[0], PANEL_FONT[1], "bold"), wraplength=wrap - 24,
+                     anchor="w", justify="left").pack(fill="x", padx=12, pady=(10, 2))
+            tk.Label(body, text="粘贴聊天记录、草稿或大纲，整理成当前焦点的可执行子步", fg=PANEL_MUTED, bg=PANEL_CARD,
+                     font=PANEL_FONT, wraplength=wrap - 24, anchor="w", justify="left").pack(fill="x", padx=12, pady=(2, 8))
+            shell, editor = _text_box(body, height=8, width=54)
+            shell.pack(fill="x", padx=12)
+            try:
+                clipboard = window.clipboard_get()
+            except tk.TclError:
+                clipboard = ""
+            if clipboard.strip():
+                editor.insert("1.0", clipboard)
+                editor.tag_add("sel", "1.0", "end-1c")
+            error = tk.Label(body, bg=PANEL_CARD, fg=PANEL_ERROR, font=PANEL_FONT, anchor="w")
+            error.pack(fill="x", padx=12, pady=(4, 8))
+
+            def submit(_event=None) -> str:
+                nonlocal source
+                text = editor.get("1.0", "end-1c").strip()
+                if not text:
+                    error.configure(text="请先粘贴或输入一段文本")
+                    return "break"
+                source = text
+                window.destroy()
+                return "break"
+
+            cancel = _dialog_button(footer, "取消", window.destroy, subtle=True)
+            cancel.pack(side="right")
+            organize = _dialog_button(footer, "整理步骤", submit, primary=True)
+            organize.pack(side="right", padx=(0, 5))
+            editor.bind("<Control-Return>", submit)
+            window.bind("<Control-Return>", submit)
+
+            def activate_button() -> None:
+                focused = window.focus_get()
+                if focused in (cancel, organize):
+                    focused.invoke()
+
+            self._wait_dialog(window, body, editor, activate_button, min_body_width=wrap)
+        return source
+
     def _confirm_focus_analysis(
         self, focus: TodoItem, analysis: FocusAnalysis,
         reanalyze: Callable[[FocusRefinement, Callable[[FocusAnalysis | str], None]], None],
+        is_current: Callable[[], bool],
     ) -> tuple[FocusDecision, FocusAnalysis, tuple[str, ...]] | None:
-        chosen: tuple[FocusDecision, FocusAnalysis, tuple[str, ...]] | None = None
-        latest = analysis
-        with self._modal_dialog("理一下这件事", keep_panel=True, min_width=540) as (window, _, body, footer, wrap):
+        return self._edit_focus_steps(focus, analysis, reanalyze, is_current)
+
+    def _confirm_extracted_steps(
+        self, focus: TodoItem, steps: tuple[str, ...],
+        reextract: Callable[[FocusRefinement, Callable[[tuple[str, ...] | str], None]], None],
+        is_current: Callable[[], bool],
+    ) -> tuple[str, ...] | None:
+        chosen = self._edit_focus_steps(focus, steps, reextract, is_current)
+        return chosen[2] if chosen is not None else None
+
+    def _edit_focus_steps(
+        self, focus: TodoItem, draft: _FocusDraft,
+        rework: Callable[[FocusRefinement, Callable[[_FocusDraft | str], None]], None],
+        is_current: Callable[[], bool],
+    ) -> tuple[FocusDecision, _FocusDraft, tuple[str, ...]] | None:
+        chosen: tuple[FocusDecision, _FocusDraft, tuple[str, ...]] | None = None
+        latest = draft
+        analyzing = isinstance(draft, FocusAnalysis)
+        title = "理一下这件事" if analyzing else "整理出来的步骤"
+        with self._modal_dialog(title, keep_panel=True, min_width=540) as (window, _, body, footer, wrap):
             rows: list[_FocusRow] = []
             decisions: dict[FocusDecision, tk.Button] = {}
             pending: str | None = None
+            previous_discards: tuple[str, ...] = ()
 
             def step_texts(kept: bool) -> tuple[str, ...]:
                 texts = (" ".join(item.entry.get().split()) for item in rows if item.kept == kept)
@@ -617,20 +739,21 @@ class Desktop:
             tk.Label(body, text=f"🎯 {focus.title}", fg=PANEL_GREEN, bg=PANEL_CARD,
                      font=(PANEL_FONT[0], PANEL_FONT[1], "bold"), wraplength=wrap - 24,
                      anchor="w", justify="left").pack(fill="x", padx=12, pady=(10, 2))
-            verdict = tk.Label(body, bg=PANEL_CARD, font=(PANEL_FONT[0], PANEL_FONT[1], "bold"),
-                               wraplength=wrap - 24, anchor="w", justify="left")
-            verdict.pack(fill="x", padx=12, pady=2)
-            reason = tk.Label(body, fg=PANEL_INK, bg=PANEL_CARD, font=PANEL_FONT,
-                              wraplength=wrap - 24, anchor="w", justify="left")
-            reason.pack(fill="x", padx=12, pady=(2, 6))
+            if analyzing:
+                verdict = tk.Label(body, bg=PANEL_CARD, font=(PANEL_FONT[0], PANEL_FONT[1], "bold"),
+                                   wraplength=wrap - 24, anchor="w", justify="left")
+                verdict.pack(fill="x", padx=12, pady=2)
+                reason = tk.Label(body, fg=PANEL_INK, bg=PANEL_CARD, font=PANEL_FONT,
+                                  wraplength=wrap - 24, anchor="w", justify="left")
+                reason.pack(fill="x", padx=12, pady=(2, 6))
             tk.Frame(body, bg=PANEL_BORDER, height=1).pack(fill="x", padx=12, pady=(4, 6))
-            tk.Label(body, text="下一步（点左侧色条或 Ctrl+Space 选/弃 · Alt+↑↓ 调序）", fg=PANEL_MUTED, bg=PANEL_CARD,
+            tk.Label(body, text="下一步（点左侧色条或 Ctrl+/ 选/弃 · Alt+↑↓ 调序）", fg=PANEL_MUTED, bg=PANEL_CARD,
                      font=PANEL_FONT, anchor="w").pack(fill="x", padx=12, pady=(0, 4))
 
             rows_frame = tk.Frame(body, bg=PANEL_CARD)
             rows_frame.pack(fill="x")
             rows_frame.columnconfigure(0, weight=1)
-            empty_label = tk.Label(rows_frame, text="暂无子步（采纳时仅写入必要性）", fg=PANEL_MUTED,
+            empty_label = tk.Label(rows_frame, text="暂无子步（采纳时仅写入必要性）" if analyzing else "暂无子步", fg=PANEL_MUTED,
                                    bg=PANEL_CARD, font=PANEL_FONT, anchor="w")
 
             def refresh_rows() -> None:
@@ -669,7 +792,7 @@ class Desktop:
                         target = rows[min(index, len(rows) - 1)].entry if rows else add_btn
                         target.focus_set()
 
-                delete = tk.Button(tail, text="×", command=remove, font=PANEL_FONT, fg="#8ba198",
+                delete = tk.Button(tail, text="×", command=remove, font=PANEL_FONT, fg=FOCUS_STEP_DONE,
                                    activeforeground=PANEL_ERROR, activebackground=PANEL_TINT, cursor="hand2",
                                    relief="flat", borderwidth=0, highlightthickness=0, takefocus=False)
 
@@ -681,13 +804,18 @@ class Desktop:
                     stripe.configure(bg=PANEL_GREEN if item.kept else PANEL_BORDER)
                     tail.configure(bg=bg)
                     delete.configure(bg=bg)
-                    entry.configure(bg=bg, readonlybackground=bg, fg=PANEL_INK if item.kept else "#8ba198")
+                    entry.configure(bg=bg, readonlybackground=bg, fg=PANEL_INK if item.kept else FOCUS_STEP_DONE)
 
                 def toggle(_event) -> str:
                     if pending is None:
                         item.kept = not item.kept
                         style(window.focus_get() is entry)
                     return "break"
+
+                def toggle_ime(event: tk.Event) -> str | None:
+                    if event.keycode == 191 or event.keysym in {"slash", "question"}:
+                        return toggle(event)
+                    return None
 
                 def navigate(delta: int, *, move: bool = False) -> str:
                     index = rows.index(item)
@@ -717,7 +845,8 @@ class Desktop:
                     widget.bind("<Leave>", hide_delete)
                 for widget in (stripe_area, stripe):
                     widget.bind("<Button-1>", toggle)
-                entry.bind("<Control-space>", toggle)
+                entry.bind("<Control-slash>", toggle)
+                entry.bind("<Control-KeyPress>", toggle_ime)
                 entry.bind("<Return>", lambda _event: "break")
                 entry.bind("<FocusIn>", lambda _event: style(True))
                 entry.bind("<FocusOut>", lambda _event: style(False))
@@ -742,7 +871,8 @@ class Desktop:
             feedback.pack(side="left", fill="both", expand=True, padx=(0, 6), ipadx=5)
             status = tk.Label(body, bg=PANEL_CARD, fg=PANEL_MUTED, font=PANEL_FONT, anchor="w",
                               wraplength=wrap - 24, justify="left")
-            placeholder = "补充一句背景或纠偏，如：只有一篇，想找实验切入点"
+            placeholder = ("补充一句背景或纠偏，如：只有一篇，想找实验切入点" if analyzing
+                           else "补充一句整理要求，如：合并前两条、保留具体参数")
             showing_hint = False
 
             def sync_placeholder(focused: bool) -> None:
@@ -766,18 +896,22 @@ class Desktop:
                 status.pack_forget()
 
             def render_result() -> None:
-                verdict.configure(text=latest.verdict_label, fg=FOCUS_COLORS[latest.verdict_label])
-                reason.configure(text=latest.reason)
+                analysis = latest if isinstance(latest, FocusAnalysis) else None
+                if analysis is not None:
+                    verdict.configure(text=analysis.verdict_label, fg=FOCUS_COLORS[analysis.verdict_label])
+                    reason.configure(text=analysis.reason)
                 for item in rows:
                     item.frame.destroy()
                 rows.clear()
-                for step in latest.steps:
+                for step in latest.steps if isinstance(latest, FocusAnalysis) else latest:
                     add_row(step)
                 refresh_rows()
                 for button in decisions.values():
                     button.destroy()
-                primary = {"do_now": "adopt", "defer": "defer", "drop": "drop"}[latest.verdict]
-                for action, label in (("drop", "砍掉"), ("defer", "延后"), ("adopt", "采纳并写入笔记")):
+                primary = {"do_now": "adopt", "defer": "defer", "drop": "drop"}[analysis.verdict] if analysis else "adopt"
+                options = ((("drop", "砍掉"), ("defer", "延后"), ("adopt", "采纳并写入笔记"))
+                           if analyzing else (("adopt", "写入笔记"),))
+                for action, label in options:
                     button = _dialog_button(footer, label, lambda action=action: choose(action), primary=action == primary)
                     button.pack(side="right", padx=(0, 5))
                     decisions[action] = button
@@ -792,18 +926,24 @@ class Desktop:
                 nonlocal pending
                 if pending is not None:
                     return "break"
-                refinement = FocusRefinement("" if showing_hint else feedback.get().strip(),
-                                             step_texts(True), step_texts(False))
-                results: SimpleQueue[FocusAnalysis | str] = SimpleQueue()
+                kept = step_texts(True)
+                kept_keys = {text.casefold() for text in kept}
+                discarded = tuple(text for text in previous_discards if text.casefold() not in kept_keys)
+                refinement = FocusRefinement("" if showing_hint else feedback.get().strip(), kept,
+                                             tuple(dict.fromkeys((*discarded, *step_texts(False)))))
+                results: SimpleQueue[_FocusDraft | str] = SimpleQueue()
 
                 # The main action queue waits for this modal to close.
                 def receive() -> None:
-                    nonlocal pending, latest
+                    nonlocal pending, latest, previous_discards
                     if results.empty():
                         pending = self.root.after(50, receive)
                         return
                     outcome = results.get_nowait()
                     pending = None
+                    if not is_current():
+                        window.destroy()
+                        return
                     set_loading(False)
                     focused = window.focus_get() is feedback
                     if isinstance(outcome, str):
@@ -811,6 +951,8 @@ class Desktop:
                         show_status(outcome, error=True)
                         return
                     latest = outcome
+                    if not analyzing:
+                        previous_discards = refinement.discarded_steps
                     sync_placeholder(True)
                     feedback.delete(0, "end")
                     sync_placeholder(focused)
@@ -820,7 +962,7 @@ class Desktop:
                 pending = self.root.after(50, receive)
                 set_loading(True)
                 show_status("正在重理…")
-                reanalyze(refinement, results.put)
+                rework(refinement, results.put)
                 return "break"
 
             refine_btn = _dialog_button(form, "重理", refine, padx=8, pady=3)
@@ -830,7 +972,7 @@ class Desktop:
             feedback.bind("<FocusOut>", lambda _event: sync_placeholder(False))
             sync_placeholder(False)
 
-            ignore = _dialog_button(footer, "忽略", window.destroy, subtle=True)
+            ignore = _dialog_button(footer, "忽略" if analyzing else "取消", window.destroy, subtle=True)
             ignore.pack(side="right")
             render_result()
 
@@ -851,12 +993,17 @@ class Desktop:
     def toggle_panel(self, primary: tuple[PanelAction, ...], secondary: tuple[PanelAction, ...], *,
                      summary: Callable[[], tuple[str, int, str]], unit: str,
                      enqueue: Callable[[Callable[[], None]], None], todo: Callable[[str], bool] | None,
-                     activate: Callable[[int], bool], focus_settings: JournalSettings | None = None,
+                     activate: Callable[[int], bool], browse_status: Callable[[], BrowseStatus],
+                     manage_browse: Callable[[], None], end_browse_plan: Callable[[], str],
+                     restore_browse: Callable[[], str], focus_settings: JournalSettings | None = None,
                      analyze_focus: Callable[
                          [FocusState, Callable[[FocusAnalysis | str], None], FocusRefinement | None], None
                      ] | None = None,
+                     extract_focus_steps: Callable[
+                         [FocusState, str, Callable[[tuple[str, ...] | str], None], FocusRefinement | None], None
+                     ] | None = None,
                      sync_focus: Callable[[FocusState, TodoItem | None, bool], TodoItem | None] | None = None) -> None:
-        if self.close_panel() or self.modal or self.root.grab_current() is not None:
+        if self.close_panel() or self.modal or self.root.grab_current() is not None or self._focus_browse_manager():
             return
         if self.quiz_window_visible():
             self.focus_quiz_window()
@@ -905,6 +1052,62 @@ class Desktop:
             enqueue(action)
             return "break"
 
+        browse_rows = tk.Frame(panel, bg=bg)
+        browse_rows.columnconfigure(0, weight=1)
+        browse_feedback_until = 0.0
+        browse_feedback = tk.Label(browse_rows, bg=bg, fg=green, font=font, anchor="w")
+        browse_feedback.grid(row=2, column=0, sticky="ew")
+
+        def inline_browse_action(action: Callable[[], str]) -> None:
+            window.focus_force()
+
+            def apply() -> None:
+                nonlocal browse_feedback_until
+                message = action()
+                if self._panel_window is window:
+                    browse_feedback.configure(text=message)
+                    browse_feedback_until = monotonic() + 3.5
+                    refresh()
+
+            enqueue(apply)
+
+        def browse_row(index: int, action_label: str, action: Callable[[], str]) -> tuple[tk.Frame, tk.Label]:
+            row = tk.Frame(browse_rows, bg=PANEL_TINT, padx=8, pady=4, highlightthickness=1,
+                           highlightbackground=PANEL_BORDER)
+            row.grid(row=index, column=0, sticky="ew", pady=(0, 4))
+            row.columnconfigure(0, weight=1)
+            label = tk.Label(row, bg=PANEL_TINT, fg=green, font=font, anchor="w")
+            label.grid(row=0, column=0, sticky="ew")
+            for column, (text, run) in enumerate((("管理", lambda: perform(manage_browse)),
+                                                  (action_label, lambda: inline_browse_action(action))), 1):
+                btn = _dialog_button(row, text, run, padx=6, pady=2)
+                btn.grid(row=0, column=column, padx=(4, 0))
+                btn.bind("<Return>", lambda _event, btn=btn: btn.invoke())
+            return row, label
+
+        plan_row, plan_label = browse_row(0, "结束", end_browse_plan)
+        muted_row, muted_label = browse_row(1, "恢复", restore_browse)
+        plan_note = tk.Label(plan_row, bg=PANEL_TINT, fg=muted, font=(font[0], 9), anchor="w")
+        plan_note.grid(row=1, column=0, columnspan=3, sticky="ew")
+
+        def refresh_browse() -> None:
+            view = browse_status()
+            plan_label.configure(text=view.plan)
+            plan_note.configure(text=f"目标：{_one_line(view.note, 30)}" if view.note else "")
+            muted_label.configure(text=f"刷网页提醒已免打扰（至 {view.muted_until}）" if view.muted_until else "")
+            has_feedback = browse_feedback_until > monotonic()
+            for widget, visible in ((plan_row, view.plan), (plan_note, view.note), (muted_row, view.muted_until),
+                                    (browse_feedback, has_feedback)):
+                if visible:
+                    widget.grid()
+                    continue
+                widget.grid_remove()
+            if not (view.plan or view.muted_until or has_feedback):
+                browse_rows.pack_forget()
+                return
+            if not browse_rows.winfo_manager():
+                browse_rows.pack(fill="x", after=header, pady=(6, 0))
+
         def button(parent: tk.Frame, text: str, command: Callable[[], object], *, large: bool = False,
                    primary: bool = False) -> tk.Button:
             btn_bg, btn_fg = (green, "white") if primary else (card, green)
@@ -937,26 +1140,73 @@ class Desktop:
         filler_view = None
         step_page = 0
         reviewing = None
+        focus_layout = None
+        cue_label = None
+        step_buttons: list[tuple[tk.Button, tk.Button]] = []
+        request_buttons: list[tuple[tk.Button, bool]] = []
         focus_feedback = tk.StringVar(master=window)
 
+        def set_request_states() -> None:
+            for widget, available in request_buttons:
+                widget.configure(state="normal" if available and reviewing is None else "disabled")
+
+        def refresh_steps(focus: TodoItem, cue: str) -> None:
+            if cue_label is not None:
+                cue_label.configure(text=cue, fg=green if focus.next_step is not None else muted)
+            first = step_page * 4
+            for step, (btn, wait) in zip(focus.steps[first:first + 4], step_buttons, strict=True):
+                mark = "✓" if step.done else ("⏳" if step.waiting else "□")
+                color = FOCUS_STEP_DONE if step.done else green
+                btn.configure(text=f"{mark}  {_one_line(step.text, 30)}", fg=color, activeforeground=color)
+                if step.done:
+                    wait.pack_forget()
+                    continue
+                wait.configure(text="恢复" if step.waiting else "等")
+                if not wait.winfo_manager():
+                    wait.pack(side="right", padx=(4, 0), before=btn)
+
         def draw_focus(state: FocusState, filler: TodoItem | None) -> None:
-            nonlocal focus_view, filler_view, step_page
-            previous_focus = focus_view.current if focus_view is not None else None
+            nonlocal focus_view, filler_view, step_page, focus_layout, cue_label
             focus_view, filler_view = state, filler
+            focus = state.current
+            todos = state.open_todos
+            lightweight = state.lightweight_todos
+            layout = None
+            if focus is not None:
+                identity = (state.when.date(), focus.line_index, focus.title)
+                next_step = focus.next_step
+                waiting = bool(focus.waiting_steps)
+                show_gap = waiting or filler is not None
+                cue = "主线等待推进中" if waiting else ""
+                if show_gap and next_step is not None:
+                    cue = f"此刻可做：{_one_line(next_step.text, 32)}"
+                last_page = max(0, (len(focus.steps) - 1) // 4)
+                if focus_layout is None or focus_layout[0] != identity:
+                    step_page = focus.steps.index(next_step) // 4 if next_step is not None else 0
+                step_page = min(step_page, last_page)
+                layout = (identity, focus.necessity, len(focus.steps), step_page, show_gap, bool(cue),
+                          len(todos) == 1, lightweight, filler)
+                if layout == focus_layout:
+                    refresh_steps(focus, cue)
+                    set_request_states()
+                    return
+            focus_layout = layout
+            cue_label = None
+            step_buttons.clear()
+            request_buttons.clear()
             previous = window.focus_get()
             if previous is not None and str(previous).startswith(f"{focus_card}."):
                 entry.focus_set()
             for child in focus_card.winfo_children():
                 child.destroy()
-            focus = state.current
-            todos = state.open_todos
-            lightweight = state.lightweight_todos
             tk.Label(focus_card, textvariable=focus_feedback, bg=card, fg=muted, font=(font[0], 9),
                      anchor="w", justify="left", wraplength=round(410 * scale)).pack(side="bottom", fill="x")
 
-            def label(text: str, color: str = green, *, bold: bool = False) -> None:
-                tk.Label(focus_card, text=text, bg=card, fg=color, anchor="w",
-                         font=(font[0], 9, "bold" if bold else "normal")).pack(fill="x")
+            def label(text: str, color: str = green, *, bold: bool = False) -> tk.Label:
+                widget = tk.Label(focus_card, text=text, bg=card, fg=color, anchor="w",
+                                  font=(font[0], 9, "bold" if bold else "normal"))
+                widget.pack(fill="x")
+                return widget
 
             def action(parent: tk.Frame, text: str, run: Callable[[], None], *, primary: bool = False) -> tk.Button:
                 btn = _dialog_button(parent, text, run, primary=primary, padx=6, pady=2)
@@ -1000,33 +1250,24 @@ class Desktop:
             if focus.necessity:
                 color = FOCUS_COLORS.get(focus.necessity.split(" — ", 1)[0], muted)
                 label(f"必要性：{_one_line(focus.necessity, 32)}", color)
-            next_step = focus.next_step
-            waiting = focus.waiting_steps
-            if waiting or filler is not None:
-                if next_step is not None:
-                    label(f"此刻可做：{_one_line(next_step.text, 32)}")
-                if waiting and next_step is None:
-                    label("主线等待推进中", muted)
-            last_page = max(0, (len(focus.steps) - 1) // 4)
-            if previous_focus is None or (previous_focus.line_index, previous_focus.title) != (focus.line_index, focus.title):
-                step_page = focus.steps.index(next_step) // 4 if next_step is not None else 0
-            step_page = min(step_page, last_page)
+            if cue:
+                cue_label = label(cue)
             first = step_page * 4
-            for index, step in enumerate(focus.steps[first:first + 4], first):
-                mark = "✓" if step.done else ("⏳" if step.waiting else "□")
+            for index in range(first, min(first + 4, len(focus.steps))):
                 row = tk.Frame(focus_card, bg=card)
                 row.pack(fill="x", pady=(2, 0))
 
                 def toggle(edit, index=index) -> None:
-                    path = edit(focus_settings, index, state.when, expected=focus) if _is_today(state) else None
+                    source = focus_view
+                    path = edit(focus_settings, index, source.when, expected=source.current) if _is_today(source) else None
                     changed(path is not None)
 
-                if not step.done:
-                    action(row, "恢复" if step.waiting else "等",
-                           lambda toggle=toggle: toggle(toggle_focus_step_waiting)).pack(side="right", padx=(4, 0))
-                btn = action(row, f"{mark}  {_one_line(step.text, 30)}", lambda toggle=toggle: toggle(toggle_focus_step))
+                wait = action(row, "", lambda toggle=toggle: toggle(toggle_focus_step_waiting))
+                btn = action(row, "", lambda toggle=toggle: toggle(toggle_focus_step))
                 btn.configure(anchor="w")
                 btn.pack(side="left", fill="x", expand=True)
+                step_buttons.append((btn, wait))
+            refresh_steps(focus, cue)
 
             if last_page:
                 pages = tk.Frame(focus_card, bg=card)
@@ -1035,7 +1276,7 @@ class Desktop:
                 def turn(offset: int) -> None:
                     nonlocal step_page
                     step_page += offset
-                    draw_focus(state, filler)
+                    draw_focus(focus_view, filler_view)
                     center_panel()
 
                 if step_page:
@@ -1058,63 +1299,27 @@ class Desktop:
                     btn.configure(anchor="w")
                     btn.pack(side="left", fill="x", expand=True)
 
-            def review() -> None:
-                nonlocal reviewing
-                reviewing = state
-                review_button.configure(state="disabled")
-                focus_feedback.set("正在理一下…")
-
-                def ready(outcome: FocusAnalysis | str) -> None:
-                    nonlocal reviewing
-                    if self._panel_window is not window or reviewing is not state:
-                        return
-                    reviewing = None
-                    fresh = read_focus_state(focus_settings)
-                    if self.modal or not _is_today(state) or fresh.current != focus:
-                        changed(False)
-                        return
-                    if isinstance(outcome, str):
-                        focus_feedback.set(outcome)
-                        update_focus(fresh, redraw=True)
-                        return
-                    result = self._confirm_focus_analysis(
-                        focus, outcome, lambda refinement, complete: analyze_focus(state, complete, refinement)
-                    )
-                    if self._panel_window is not window:
-                        return
-                    if result is None:
-                        changed(True)
-                    elif not _is_today(state):
-                        changed(False)
-                    else:
-                        decision, latest, edited_steps = result
-                        if decision == "adopt":
-                            changed(apply_focus_analysis(focus_settings, verdict_label=latest.verdict_label,
-                                                         reason=latest.reason, steps=edited_steps,
-                                                         when=state.when, expected=focus) is not None)
-                        elif decision in ("defer", "drop"):
-                            resolve(defer_focus if decision == "defer" else drop_focus)
-                    entry.focus_force()
-
-                analyze_focus(state, ready, None)
-
             def resolve(edit) -> None:
-                path = edit(focus_settings, state.when, expected=focus) if _is_today(state) else None
+                source = focus_view
+                path = edit(focus_settings, source.when, expected=source.current) if _is_today(source) else None
                 changed(path is not None)
 
             actions = tk.Frame(focus_card, bg=card)
             actions.pack(fill="x", pady=(5, 0))
             review_button = action(actions, "理一下", review, primary=True)
             review_button.pack(side="left", padx=(0, 4))
-            if reviewing is not None or analyze_focus is None:
-                review_button.configure(state="disabled")
+            extract_button = action(actions, "贴步骤", lambda: review(from_text=True))
+            extract_button.pack(side="left", padx=(0, 4))
+            request_buttons.extend(((review_button, analyze_focus is not None),
+                                    (extract_button, extract_focus_steps is not None)))
+            set_request_states()
             switch = action(actions, "切换", choose)
             switch.pack(side="left", padx=(0, 4))
             if len(todos) == 1:
                 switch.configure(state="disabled")
             for text, edit in (("完成", complete_focus), ("延后", defer_focus), ("砍掉", drop_focus)):
                 action(actions, text, lambda edit=edit: resolve(edit)).pack(side="left", padx=(0, 4))
-            if waiting or filler is not None:
+            if show_gap:
                 action(actions, "浮条", lambda: update_focus(read_focus_state(focus_settings), wake=True)).pack(side="left")
 
         def update_focus(state: FocusState, *, pick: TodoItem | None = None,
@@ -1128,6 +1333,85 @@ class Desktop:
         def changed(ok: bool, *, pick: TodoItem | None = None) -> None:
             focus_feedback.set("" if ok else FOCUS_WRITE_ERROR)
             update_focus(read_focus_state(focus_settings), pick=pick if ok else None, redraw=True)
+
+        def review(*, from_text: bool = False) -> None:
+            nonlocal reviewing
+            if reviewing is not None:
+                return
+            state = focus_view
+            focus = state.current
+            reviewing = state
+            set_request_states()
+            source_text = self._prompt_steps_source(focus) if from_text else None
+
+            def is_current() -> bool:
+                return (self._panel_window is window and _is_today(state)
+                        and focus.same_snapshot(read_focus_state(focus_settings, state.when).current))
+
+            def finish(message: str = "") -> None:
+                nonlocal reviewing
+                reviewing = None
+                if self._panel_window is not window:
+                    if from_text and message:
+                        self.notify("整理步骤", "快捷面板已关闭，已忽略整理结果。")
+                    return
+                focus_feedback.set(message)
+                update_focus(read_focus_state(focus_settings), redraw=True)
+                if not self.modal:
+                    entry.focus_force()
+
+            if from_text and source_text is None:
+                finish()
+                return
+            if not is_current():
+                finish(FOCUS_WRITE_ERROR)
+                return
+            focus_feedback.set("正在整理步骤…" if from_text else "正在理一下…")
+
+            def save(write: Callable[[], bool]) -> None:
+                ok = self._panel_window is window and _is_today(state) and write()
+                finish("" if ok else FOCUS_WRITE_ERROR)
+
+            def ready(outcome: FocusAnalysis | tuple[str, ...] | str) -> None:
+                if reviewing is not state:
+                    return
+                if self.modal or not is_current():
+                    finish(FOCUS_WRITE_ERROR)
+                    return
+                if isinstance(outcome, str):
+                    finish(outcome)
+                    return
+                if isinstance(outcome, tuple):
+                    steps = self._confirm_extracted_steps(
+                        focus, outcome, lambda refinement, complete: extract_focus_steps(
+                            state, source_text, complete, refinement
+                        ), is_current,
+                    )
+                    if steps is None:
+                        finish("" if is_current() else FOCUS_WRITE_ERROR)
+                        return
+                    save(lambda: append_focus_steps(focus_settings, steps, state.when, expected=focus) is not None)
+                    return
+                result = self._confirm_focus_analysis(
+                    focus, outcome, lambda refinement, complete: analyze_focus(state, complete, refinement), is_current,
+                )
+                if result is None:
+                    finish("" if is_current() else FOCUS_WRITE_ERROR)
+                    return
+                decision, latest, steps = result
+                if decision == "adopt":
+                    save(lambda: apply_focus_analysis(focus_settings, verdict_label=latest.verdict_label,
+                                                      reason=latest.reason, steps=steps, when=state.when,
+                                                      expected=focus) is not None)
+                    return
+                resolve = defer_focus if decision == "defer" else drop_focus
+                save(lambda: resolve(focus_settings, state.when, expected=focus) is not None)
+
+            if source_text is not None:
+                entry.focus_force()
+                extract_focus_steps(state, source_text, ready, None)
+                return
+            analyze_focus(state, ready, None)
 
         def record_focus(_event=None) -> str:
             if entry.get().strip():
@@ -1185,11 +1469,10 @@ class Desktop:
         def refresh(initial: tuple[str, int, str] | None = None) -> None:
             if self._panel_window is not window:
                 return
-            if initial is None:
-                self._panel_refresh_timer = window.after(500, lambda: enqueue(refresh))
             tracking, cents, hotkey = initial if initial is not None else summary()
             status.configure(text=tracking)
             balance.configure(text=f"可用余额  {amount_text(cents)} {unit}", fg="#ffb8ac" if cents < 0 else "#d9efe5")
+            refresh_browse()
             for index, ((label, _), widget) in enumerate(zip(primary, action_buttons, strict=True), 1):
                 text = label() if callable(label) else label
                 widget.configure(text=f"{index}  {text.removesuffix('...')}")
@@ -1203,6 +1486,11 @@ class Desktop:
             if focus_view is not None and focus_view.current is not None:
                 open_hint += " · Ctrl+Enter 加子步，末尾加 #等待"
             hints.configure(text=f"{todo_hint}Alt/Ctrl+1–6 操作 · Esc 关闭\n{open_hint}")
+
+        def refresh_periodically() -> None:
+            if self._panel_window is window:
+                self._panel_refresh_timer = window.after(500, lambda: enqueue(refresh_periodically))
+                refresh()
 
         def close_if_unfocused() -> None:
             self._panel_focus_timer = None
@@ -1224,10 +1512,17 @@ class Desktop:
                 # The tray's left-button release may arrive just after focus leaves the panel.
                 self._panel_focus_timer = window.after(250, close_if_unfocused)
 
+        panel_size = None
+
         def center_panel() -> None:
+            nonlocal panel_size
             window.update_idletasks()
-            x = max(0, (window.winfo_screenwidth() - window.winfo_reqwidth()) // 2)
-            y = max(0, (window.winfo_screenheight() - window.winfo_reqheight()) // 2)
+            size = (window.winfo_reqwidth(), window.winfo_reqheight())
+            if size == panel_size:
+                return
+            panel_size = size
+            x = max(0, (window.winfo_screenwidth() - size[0]) // 2)
+            y = max(0, (window.winfo_screenheight() - size[1]) // 2)
             window.geometry(f"+{x}+{y}")
 
         window.bind("<FocusIn>", focus_in)
@@ -1241,7 +1536,7 @@ class Desktop:
         window.lift()
         activate(window.winfo_id())
         (entry if todo is not None else action_buttons[0]).focus_force()
-        self._panel_refresh_timer = window.after(500, lambda: enqueue(refresh))
+        self._panel_refresh_timer = window.after(500, lambda: enqueue(refresh_periodically))
 
     def _center_window(self, window: tk.Toplevel, width: int, height: int) -> None:
         screen_w = window.winfo_screenwidth()
@@ -1446,9 +1741,13 @@ class Desktop:
                     focus_changed()
                 updated = read_focus_state(focus_settings, focus.when).current if step is not None else None
                 current = None
-                if updated is not None and updated.line_index == item.line_index and updated.title == item.title:
-                    target.set(f"🎯 {updated.summary}")
-                    current = updated if updated.next_step is None else None
+                if updated is not None:
+                    checked = replace(item, steps=tuple(
+                        replace(candidate, done=True) if candidate == step else candidate for candidate in item.steps
+                    ))
+                    if updated.same_snapshot(checked):
+                        target.set(f"🎯 {updated.summary}")
+                        current = updated if updated.next_step is None else None
                 report("已勾选当前子步。" if step is not None else "已完成当前焦点。")
                 render_buttons()
 
@@ -1757,7 +2056,7 @@ class Desktop:
         heading = "你刚才定好的最小一步：" if is_user_step else "打断前正在处理："
         tk.Label(inner, text=heading, bg=PANEL_CARD, fg=PANEL_GREEN,
                  font=(PANEL_FONT[0], 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
-        clean_step = " ".join(step_text.strip().split())[:220] or "回到上一个工作窗口，先做 2 分钟热身"
+        clean_step = " ".join(step_text.strip().split())[:220] or "回到上一个工作窗口，先推进一小步"
         tk.Label(inner, text=clean_step, bg=PANEL_CARD, fg=PANEL_INK,
                  font=PANEL_FONT, wraplength=410, justify="left", anchor="w").pack(fill="x")
 
@@ -1887,6 +2186,137 @@ class Desktop:
         window.lift()
         window.focus_force()
 
+    def _focus_browse_manager(self) -> bool:
+        window = self._browse_manager_window
+        if window is None:
+            return False
+        window.lift()
+        window.focus_force()
+        return True
+
+    def close_browse_manager(self) -> None:
+        window = self._browse_manager_window
+        if window is None:
+            return
+        window.after_cancel(self._browse_manager_timer)
+        self._browse_manager_window = None
+        self._browse_manager_timer = None
+        window.destroy()
+
+    def show_browse_manager(self, settings: BrowseGuardSettings, resume_time: str, read_status: Callable[[], BrowseStatus],
+                            save_plan: Callable[[int, str, bool], str], end_plan: Callable[[], str],
+                            set_muted: Callable[[bool], str], *, enqueue: Callable[[Callable[[], None]], None]) -> None:
+        if self.modal or self._focus_browse_manager():
+            return
+        self.close_panel()
+        window = tk.Toplevel(self.root)
+        self._browse_manager_window = window
+        window.withdraw()
+        window.title(BROWSE_TITLE)
+        window.resizable(False, False)
+        window.attributes("-topmost", True)
+        scale = window.winfo_fpixels("1i") / 96
+        wrap = min(round(450 * scale), window.winfo_screenwidth() - 112)
+        bold = (*PANEL_FONT, "bold")
+        durations = settings.continue_durations_minutes
+
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
+        panel.pack(fill="both", expand=True)
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=10)
+        header.pack(fill="x")
+        tk.Label(header, text=BROWSE_TITLE, bg=PANEL_GREEN, fg=PANEL_CARD, font=bold, anchor="w").pack(fill="x")
+        status = tk.Label(header, bg=PANEL_GREEN, fg=PANEL_SUBTITLE, font=PANEL_FONT, height=2, anchor="nw",
+                          wraplength=wrap, justify="left")
+        status.pack(fill="x", pady=(4, 0))
+
+        plan = tk.Frame(panel, bg=PANEL_CARD, padx=10, pady=8, highlightthickness=1, highlightbackground=PANEL_BORDER)
+        plan.pack(fill="x", pady=(10, 0))
+        tk.Label(plan, text="计划内刷网页", bg=PANEL_CARD, fg=PANEL_GREEN, font=bold).pack(anchor="w")
+        picker, selected_minutes = _browse_duration_picker(plan, durations)
+        picker.pack(anchor="w", pady=(5, 8))
+        tk.Label(plan, text="收尾目标（选填，例如：看完这一集）", bg=PANEL_CARD, fg=PANEL_MUTED,
+                 font=PANEL_FONT).pack(anchor="w")
+        view = read_status()
+        goal = tk.StringVar(master=window, value=" ".join(view.note.split()))
+        entry = ttk.Entry(plan, textvariable=goal, font=PANEL_FONT)
+        entry.pack(fill="x", ipady=3, pady=(4, 0))
+
+        def apply(action: Callable[[], str], *, clear_goal: bool = False) -> None:
+            def run() -> None:
+                message = action()
+                if self._browse_manager_window is not window:
+                    return
+                if clear_goal:
+                    goal.set("")
+                    entry.focus_set()
+                feedback.configure(text=message)
+                refresh()
+
+            enqueue(run)
+
+        def save(extend: bool = False) -> None:
+            minutes = durations[0] if extend else selected_minutes()
+            note = " ".join(goal.get().split())
+            apply(lambda: save_plan(minutes, note, extend))
+
+        actions = tk.Frame(plan, bg=PANEL_CARD)
+        actions.pack(fill="x", pady=(8, 0))
+        start = _dialog_button(actions, "", save, primary=True)
+        extend = _dialog_button(actions, f"+{durations[0]}分", lambda: save(True))
+        end = _dialog_button(actions, "提前结束", lambda: apply(end_plan, clear_goal=True))
+        for column, btn in enumerate((start, extend, end)):
+            btn.grid(row=0, column=column, padx=(0, 6))
+
+        def toggle_mute() -> None:
+            mute = not view.muted_until
+            apply(lambda: set_muted(mute))
+
+        mute_row = tk.Frame(panel, bg=PANEL_TINT, padx=10, pady=8, highlightthickness=1, highlightbackground=PANEL_BORDER)
+        mute_row.pack(fill="x", pady=(10, 0))
+        mute_button = _dialog_button(mute_row, "", toggle_mute)
+        mute_button.pack(side="right", padx=(8, 0))
+        tk.Label(mute_row, text=f"今夜暂停网页停留提醒，到 {resume_time} 自动恢复。", bg=PANEL_TINT, fg=PANEL_MUTED,
+                 font=PANEL_FONT, anchor="w", wraplength=round(235 * scale), justify="left").pack(side="left", fill="x")
+
+        footer = tk.Frame(panel, bg=PANEL_BG)
+        footer.pack(fill="x", pady=(10, 0))
+        close = _dialog_button(footer, "关闭", self.close_browse_manager)
+        close.pack(side="right")
+        feedback = tk.Label(footer, bg=PANEL_BG, fg=PANEL_GREEN, font=PANEL_FONT, anchor="w")
+        feedback.pack(side="left", fill="x", expand=True)
+        for btn in (start, extend, end, mute_button, close):
+            btn.bind("<Return>", lambda _event, btn=btn: btn.invoke())
+
+        threshold = settings.threshold_seconds / 60
+        normal = (f"正常提醒中（非工作或收工时连续刷网页满 {threshold:g} 分钟触发）"
+                  if settings.enabled else "配置中已关闭刷网页提醒")
+
+        def refresh() -> None:
+            nonlocal view
+            view = read_status()
+            mute_status = f"今晚免打扰中（至 {view.muted_until} 自动恢复）" if view.muted_until else ""
+            status.configure(text="\n".join(filter(None, (view.plan, mute_status))) or normal)
+            start.configure(text="更新计划" if view.plan else "开始计划内刷网页")
+            for btn in (extend, end):
+                if view.plan:
+                    btn.grid()
+                    continue
+                btn.grid_remove()
+            mute_button.configure(text="恢复刷网页提醒" if view.muted_until else "今晚免打扰")
+
+        def update_status() -> None:
+            refresh()
+            self._browse_manager_timer = window.after(500, update_status)
+
+        window.bind("<Escape>", lambda _event: self.close_browse_manager())
+        window.protocol("WM_DELETE_WINDOW", self.close_browse_manager)
+        update_status()
+        window.update_idletasks()
+        self._center_window(window, max(round(490 * scale), window.winfo_reqwidth()), window.winfo_reqheight())
+        window.deiconify()
+        window.lift()
+        entry.focus_force()
+
     def close_browse_guard(self) -> None:
         if self._browse_window is not None:
             self._browse_window.destroy()
@@ -1904,7 +2334,7 @@ class Desktop:
         window = tk.Toplevel(self.root)
         self._browse_window = window
         window.withdraw()
-        window.title("有意放松 / 刷网页")
+        window.title(BROWSE_TITLE)
         window.configure(bg=PANEL_BG)
         font = PANEL_FONT
         small_font = (font[0], 9)
@@ -1916,13 +2346,13 @@ class Desktop:
 
         header = tk.Frame(panel, bg=PANEL_GREEN, padx=15, pady=11)
         header.pack(side="top", fill="x", pady=(0, 12))
-        tk.Label(header, text="有意放松 / 刷网页", bg=PANEL_GREEN, fg=PANEL_CARD,
+        tk.Label(header, text=BROWSE_TITLE, bg=PANEL_GREEN, fg=PANEL_CARD,
                  font=(font[0], 11, "bold"), anchor="w").pack(fill="x")
         context = tk.Label(header, text=background, bg=PANEL_GREEN, fg=PANEL_SUBTITLE,
                            font=small_font, wraplength=round(520 * scale), justify="left", anchor="w")
         context.pack(fill="x", pady=(3, 0))
 
-        default_hint = "点选一条或写一句收尾点 · Ctrl+Enter 有意继续 · Esc 关闭"
+        default_hint = "点选一条或写一句收尾点 · Ctrl+Enter 计划内刷网页 · Esc 关闭"
         footer = tk.Frame(panel, bg=PANEL_BG)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
         tk.Frame(footer, bg=PANEL_BORDER, height=1).pack(fill="x", pady=(0, 10))
@@ -1932,74 +2362,8 @@ class Desktop:
         buttons = tk.Frame(footer, bg=PANEL_BG)
         buttons.pack(fill="x")
 
-        selected_duration = [0]
-        track_bg = "#e1ede8"
-        duration_track = tk.Frame(buttons, bg=track_bg, padx=2, pady=2,
-                                  highlightthickness=1, highlightbackground=PANEL_BORDER)
+        duration_track, selected_minutes = _browse_duration_picker(buttons, durations)
         duration_track.pack(side="left", fill="y")
-        if len(durations) <= 5:
-            duration_buttons: list[tk.Button] = []
-
-            def select_duration(idx: int) -> None:
-                selected_duration[0] = idx
-                for pos, btn in enumerate(duration_buttons):
-                    active = pos == idx
-                    btn.configure(
-                        bg=PANEL_CARD if active else track_bg,
-                        fg=PANEL_GREEN if active else PANEL_MUTED,
-                        font=small_bold if active else small_font,
-                        highlightbackground=PANEL_BORDER_STRONG if active else track_bg,
-                    )
-
-            for idx, minutes in enumerate(durations):
-                pill = tk.Button(
-                    duration_track,
-                    text=f"{minutes}分",
-                    command=lambda i=idx: select_duration(i),
-                    bg=track_bg,
-                    fg=PANEL_MUTED,
-                    activebackground=PANEL_CARD,
-                    activeforeground=PANEL_GREEN,
-                    font=small_font,
-                    relief="flat",
-                    borderwidth=0,
-                    padx=9,
-                    pady=4,
-                    takefocus=True,
-                    highlightthickness=0,
-                    cursor="hand2",
-                )
-                pill.pack(side="left", padx=1)
-                _bind_hover(pill, bg=track_bg, hover_bg="#eef6f2", fg=PANEL_MUTED, hover_fg=PANEL_GREEN,
-                            active=lambda i=idx: selected_duration[0] == i)
-                duration_buttons.append(pill)
-            select_duration(0)
-        else:
-            duration_var = tk.StringVar(value=f"{durations[0]} 分钟")
-            menu_btn = tk.Menubutton(
-                duration_track,
-                textvariable=duration_var,
-                bg=PANEL_CARD,
-                fg=PANEL_GREEN,
-                activebackground=PANEL_TINT_HOVER,
-                activeforeground=PANEL_GREEN,
-                font=small_bold,
-                relief="flat",
-                padx=10,
-                pady=4,
-                cursor="hand2",
-                indicatoron=True,
-            )
-            menu = tk.Menu(menu_btn, tearoff=False, bg=PANEL_CARD, fg=PANEL_INK,
-                           activebackground=PANEL_TINT, activeforeground=PANEL_GREEN, font=small_font)
-            for idx, minutes in enumerate(durations):
-                def choose_duration(i=idx, m=minutes):
-                    selected_duration[0] = i
-                    duration_var.set(f"{m} 分钟")
-
-                menu.add_command(label=f"{minutes} 分钟", command=choose_duration)
-            menu_btn.configure(menu=menu)
-            menu_btn.pack(side="left")
 
         def finish(action: BrowseAction) -> str:
             answer = editor.get("1.0", "end-1c").strip() if action != "dismiss" else ""
@@ -2010,12 +2374,12 @@ class Desktop:
             if len(answer) > 500:
                 feedback.configure(text="这条表达最多 500 字。", fg=PANEL_ERROR)
                 return "break"
-            minutes = durations[selected_duration[0]]
+            minutes = selected_minutes()
             self.close_browse_guard()
             complete(action, minutes, answer)
             return "break"
 
-        _dialog_button(buttons, "有意继续", lambda: finish("continue"),
+        _dialog_button(buttons, "计划内刷网页", lambda: finish("continue"),
                        primary=True, bold=True, padx=14, pady=5).pack(side="left", fill="y", padx=(8, 0))
         _dialog_button(buttons, "今晚免打扰", lambda: finish("mute"),
                        subtle=True, padx=10, pady=5).pack(side="right", fill="y")
@@ -2069,7 +2433,7 @@ class Desktop:
             editor.insert("1.0", text)
             editor.mark_set("insert", "end")
             editor.focus_set()
-            feedback.configure(text="已填入 · Ctrl+Enter 有意继续 · Esc 关闭", fg=PANEL_MUTED)
+            feedback.configure(text="已填入 · Ctrl+Enter 计划内刷网页 · Esc 关闭", fg=PANEL_MUTED)
             refresh_selection()
 
         for text in question.get("suggestions", []):
@@ -2234,7 +2598,7 @@ class Desktop:
             self._gap_snoozed = False
         if wake:
             self._gap_snoozed = False
-        if self.anchor_bar_visible() or self._gap_snoozed:
+        if self._gap_snoozed:
             return
         self._gap_actions = actions
         if self._gap_window is not None:
@@ -2287,167 +2651,10 @@ class Desktop:
         window.geometry(f"{width}x{window.winfo_reqheight()}+{x}+{y}")
         _show_noactivate_topmost(window)
 
-    def _cancel_anchor_timer(self) -> None:
-        if self._anchor_timer is not None:
-            try:
-                self.root.after_cancel(self._anchor_timer)
-            except tk.TclError:
-                pass
-            self._anchor_timer = None
-
-    def anchor_bar_visible(self) -> bool:
-        window = self._anchor_window
-        return window is not None and window.winfo_exists()
-
-    def close_anchor_bar(self) -> None:
-        self._cancel_anchor_timer()
-        window = self._anchor_window
-        self._anchor_window = None
-        self._anchor_status_var = None
-        self._anchor_status_label = None
-        if window is not None and window.winfo_exists():
-            window.destroy()
-            if self.on_anchor_closed is not None:
-                self.on_anchor_closed()
-
-    def show_anchor_bar(self, step_text: str, duration_seconds: float, *, status: str = "",
-                        on_finish=None, on_close=None) -> None:
-        self.close_anchor_bar()
-        self._hide_gap_anchor()
-        window = tk.Toplevel(self.root)
-        window.withdraw()
-        window.overrideredirect(True)
-        window.attributes("-topmost", True)
-        self._anchor_window = window
-
-        def dismiss():
-            self.close_anchor_bar()
-            if on_close is not None:
-                on_close()
-
-        outer = tk.Frame(window, bg="#174b41", bd=0)
-        outer.pack(fill="both", expand=True)
-        body = tk.Frame(outer, bg="#f7faf9", padx=12, pady=9)
-        body.pack(fill="both", expand=True, padx=(4, 1), pady=1)
-
-        header = tk.Frame(body, bg="#f7faf9")
-        header.pack(fill="x", pady=(0, 4))
-        total_secs = max(1, int(round(duration_seconds)))
-        mins_label = max(1, round(total_secs / 60))
-        title_label = tk.Label(
-            header,
-            text=f"回到工作 · 先专注 {mins_label} 分钟",
-            bg="#f7faf9",
-            fg="#174b41",
-            font=("Microsoft YaHei UI", 9, "bold"),
-        )
-        title_label.pack(side="left")
-
-        close_btn = tk.Label(
-            header,
-            text="×",
-            bg="#f7faf9",
-            fg="#6b7280",
-            font=("Microsoft YaHei UI", 11, "bold"),
-            cursor="hand2",
-            padx=4,
-        )
-        close_btn.pack(side="right")
-        close_btn.bind("<Button-1>", lambda _e: dismiss())
-
-        timer_var = tk.StringVar(value=f"{total_secs // 60:02d}:{total_secs % 60:02d}")
-        timer_label = tk.Label(
-            header,
-            textvariable=timer_var,
-            bg="#f7faf9",
-            fg="#174b41",
-            font=("Microsoft YaHei UI", 9, "bold"),
-            padx=6,
-        )
-        timer_label.pack(side="right")
-
-        clean_step = " ".join(step_text.strip().split())
-        if len(clean_step) > 120:
-            clean_step = clean_step[:119] + "…"
-        step_label = tk.Label(
-            body,
-            text=f"下一步：{clean_step or '先回到任务推进一小步'}",
-            bg="#f7faf9",
-            fg="#111827",
-            font=("Microsoft YaHei UI", 9),
-            wraplength=330,
-            justify="left",
-            anchor="w",
-        )
-        step_label.pack(fill="x")
-
-        status_var = tk.StringVar(value=status)
-        status_label = tk.Label(
-            body,
-            textvariable=status_var,
-            bg="#f7faf9",
-            fg="#4b5563",
-            font=("Microsoft YaHei UI", 8),
-            wraplength=330,
-            justify="left",
-            anchor="w",
-        )
-        if status:
-            status_label.pack(fill="x", pady=(4, 0))
-        self._anchor_status_var = status_var
-        self._anchor_status_label = status_label
-
-        _bind_anchor_drag(window, body, header, title_label, timer_label, step_label, status_label)
-
-        window.update_idletasks()
-        width = max(360, min(400, window.winfo_reqwidth()))
-        height = window.winfo_reqheight()
-        screen_w = window.winfo_screenwidth()
-        x = max(12, screen_w - width - 24)
-        y = 18
-        window.geometry(f"{width}x{height}+{x}+{y}")
-        _show_noactivate_topmost(window)
-
-        remaining = total_secs
-
-        def tick():
-            nonlocal remaining
-            if self._anchor_window is not window or not window.winfo_exists():
-                self._anchor_timer = None
-                return
-            remaining -= 1
-            if remaining > 0:
-                timer_var.set(f"{remaining // 60:02d}:{remaining % 60:02d}")
-                self._anchor_timer = self.root.after(1000, tick)
-                return
-            timer_var.set("已进入状态 ✓")
-            if on_finish is not None:
-                on_finish()
-            self._anchor_timer = self.root.after(2500, dismiss)
-
-        self._anchor_timer = self.root.after(1000, tick)
-
-    def update_anchor_status(self, text: str, *, highlight: bool = False) -> None:
-        window = self._anchor_window
-        if window is None or not window.winfo_exists() or self._anchor_status_var is None or self._anchor_status_label is None:
-            return
-        self._anchor_status_var.set(text)
-        self._anchor_status_label.configure(fg="#a13525" if highlight else "#4b5563")
-        if text and not self._anchor_status_label.winfo_ismapped():
-            self._anchor_status_label.pack(fill="x", pady=(4, 0))
-        elif not text and self._anchor_status_label.winfo_ismapped():
-            self._anchor_status_label.pack_forget()
-        window.update_idletasks()
-        x, y = window.winfo_x(), window.winfo_y()
-        width = max(360, min(400, window.winfo_reqwidth()))
-        height = window.winfo_reqheight()
-        window.geometry(f"{width}x{height}+{x}+{y}")
-
     def stop(self) -> None:
         self.close_panel()
+        self.close_browse_manager()
         self.close_gap_anchor()
-        self.on_anchor_closed = None
-        self.close_anchor_bar()
         self.close_long_away_split()
         self.close_browse_guard()
         self.close_quiz_window()

@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+from sys import float_info
 from urllib.parse import urlsplit
 
 
@@ -108,6 +109,7 @@ class BrowseGuardSettings:
     post_leisure_window_minutes: float = 90
     min_leisure_minutes: float = 5
     continue_durations_minutes: tuple[int, ...] = (15, 30, 45)
+    auto_end_work_seconds: float = 120
 
 
 @dataclass(frozen=True)
@@ -244,6 +246,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         "post_leisure_window_minutes": defaults.post_leisure_window_minutes,
         "min_leisure_minutes": defaults.min_leisure_minutes,
         "continue_durations_minutes": list(defaults.continue_durations_minutes),
+        "auto_end_work_seconds": defaults.auto_end_work_seconds,
     } | object_value(data.get("browse_guard", {}), "browse_guard")
     if not isinstance(browse["enabled"], bool):
         raise ValueError("browse_guard.enabled 必须是布尔值")
@@ -398,6 +401,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         BrowseGuardSettings(browse["enabled"], number(browse, "threshold_seconds", 15, 7200),
                             number(browse, "cooldown_minutes", 0, 1440),
                             number(browse, "post_leisure_window_minutes", 0, 720),
-                            number(browse, "min_leisure_minutes", 0, 240), tuple(durations)),
+                            number(browse, "min_leisure_minutes", 0, 240), tuple(durations),
+                            number(browse, "auto_end_work_seconds", 0, float_info.max)),
         PanelSettings(hotkey.strip()),
     )

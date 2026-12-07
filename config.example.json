@@ -31,7 +31,8 @@
     "cooldown_minutes": 15,
     "post_leisure_window_minutes": 90,
     "min_leisure_minutes": 5,
-    "continue_durations_minutes": [15, 30, 45]
+    "continue_durations_minutes": [15, 30, 45],
+    "auto_end_work_seconds": 120
   },
   "privacy": {
     "exclude_processes": ["WeChat.exe", "Weixin.exe", "QQ.exe", "QQNT.exe", "TIM.exe", "1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"],

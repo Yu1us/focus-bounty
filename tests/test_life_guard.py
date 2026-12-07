@@ -61,15 +61,23 @@ class ConfigTests(unittest.TestCase):
                                          continue_durations_minutes=[1, 20])
         settings = self.load()
         self.assertEqual(settings.browse_guard, BrowseGuardSettings(False, 15, 0, 720, 240, (1, 20)))
+        self.assertEqual(settings.browse_guard.auto_end_work_seconds, 120)
         self.assertEqual(settings.rules.leisure_apps, {"valorant.exe"})
         self.assertEqual(settings.journal.todo_heading, "### 任务")
         self.assertEqual(settings.llm.fast_model, "fast-id")
+
+    def test_auto_end_work_seconds_overrides(self):
+        for seconds in (0, 37.5):
+            with self.subTest(seconds=seconds):
+                self.data["browse_guard"]["auto_end_work_seconds"] = seconds
+                self.assertEqual(self.load().browse_guard.auto_end_work_seconds, seconds)
 
     def test_validation_boundaries(self):
         for field, values in {
             "enabled": [1, None], "threshold_seconds": [14.9, 7200.1, True, float("nan")],
             "cooldown_minutes": [-1, 1441], "post_leisure_window_minutes": [-1, 721],
             "min_leisure_minutes": [-1, 241], "continue_durations_minutes": [[], [0], [True], [15.0], "15"],
+            "auto_end_work_seconds": [-1, True, None, "120", float("nan"), float("inf")],
         }.items():
             for value in values:
                 with self.subTest(field=field, value=value):
@@ -176,11 +184,11 @@ class JournalTests(unittest.TestCase):
         updated = path.read_bytes()
         self.assertIn("  - 补充说明\r\n".encode() + entry + b"\r\n", updated)
         self.assertEqual(updated.replace(entry, b""), original)
-        self.assertEqual(append_browse_note(settings, action="有意继续 20 分钟", trace=TRACE,
+        self.assertEqual(append_browse_note(settings, action="计划内刷网页 20 分钟", trace=TRACE,
                                            context_note="刚结束 VALORANT", question="看完哪一段？",
                                            answer="看完对比\n就关掉", when=when), path)
         text = path.read_text(encoding="utf-8")
-        for snippet in ("22:00 · 有意继续 20 分钟", "刚结束 VALORANT", PAGE.page_title, "看完哪一段？", "> 就关掉"):
+        for snippet in ("22:00 · 计划内刷网页 20 分钟", "刚结束 VALORANT", PAGE.page_title, "看完哪一段？", "> 就关掉"):
             self.assertIn(snippet, text.split("## 工作复盘")[1].split("## 随记")[0])
         self.assertEqual(read_open_todos(replace(settings, enabled=False), when), [])
         self.assertIsNone(append_todo(settings, "\n ", when))
@@ -260,6 +268,7 @@ class DesktopStub:
         self.cards = []
         self.gap = None
         self.status_text = ""
+        self.notices = []
 
     def after(self, delay, callback):
         return "timer"
@@ -268,15 +277,12 @@ class DesktopStub:
         self.status_text = text
 
     def notify(self, title, message):
-        pass
+        self.notices.append((title, message))
 
     def show_browse_guard(self, question, background, todos, durations, complete, *, return_to_work):
         self.cards.append((question, background, todos, durations, complete, return_to_work))
 
     def close_browse_guard(self):
-        pass
-
-    def close_anchor_bar(self):
         pass
 
     def update_gap_anchor(self, title, waiting, cue, actions, *, wake=False):
@@ -287,6 +293,9 @@ class DesktopStub:
 
     def quiz_window_visible(self):
         return False
+
+    def quiz(self, title, questions, answered, hint, **kwargs):
+        pass
 
     def close_quiz_window(self):
         pass
@@ -386,12 +395,14 @@ class AppTests(unittest.TestCase):
         self.assert_uncharged()
 
     def test_intentional_window_suppresses_work_recall_and_renews_once(self):
-        self.app._toggle_intentional()
+        self.app._observe(web_snapshot(self.now))
         self.choose("continue", "看完这期测评")
         first_until = self.now + 15 * 60
         self.assertEqual(self.ledger.checkpoint().intentional_until, first_until)
-        self.assertIn("有意继续至", self.app.ui.status_text)
-        self.assertIn("结束有意继续", self.app._intentional_menu_text())
+        self.assertIn("计划内刷网页至 22:15 · 区块", self.app.ui.status_text)
+        self.assertEqual(self.app._browse_menu_text(), "计划内刷网页（至 22:15）")
+        note = daily_note_path(self.app.settings.journal, datetime.fromtimestamp(self.now))
+        self.assertIn("22:00 · 计划内刷网页 15 分钟", note.read_text(encoding="utf-8"))
         work = [Span(self.now - 600, self.now - 240, WORK)]
         self.now += 60
         self.app._observe(web_snapshot(self.now, work=work))
@@ -399,7 +410,8 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(self.app.quiz)
         self.now = first_until
         self.app._observe(web_snapshot(self.now, work=work))
-        self.assertIn("看完这期测评", self.app.browse_prompt.context)
+        self.assertIn("上一轮计划内刷网页已到时间，此前写下：看完这期测评", self.app.browse_prompt.context)
+        self.assertTrue(self.app.ui.cards[-1][1].startswith("上一轮计划内刷网页已到时间"))
         self.assertEqual(self.app.browse_renewals, 1)
         self.app._observe(web_snapshot(self.now + 1, work=work))
         self.assertEqual(len(self.app.ui.cards), 2)
@@ -410,19 +422,73 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.ledger.checkpoint().intentional_note, "")
         self.assert_uncharged()
 
+    def test_continuous_work_ends_browse_plan_and_starts_settlement_in_same_poll(self):
+        settings = self.app.settings
+        self.app.settings = replace(settings, triggers=replace(settings.triggers, focus_seconds=300))
+        self.app._save_manual_browse_plan(15, "看完这期", False)
+        self.app.browse_renewals = 1
+        start = self.now
+        work = [Span(start - 600, start - 210, WORK)]
+
+        for elapsed, current, active, since in (
+            (0, WORK, True, 0), (119, WORK, True, 0), (120, PAGE, True, None),
+            (121, WORK, True, 121), (240, WORK, False, None), (241, WORK, True, 241), (360, WORK, True, 241),
+        ):
+            with self.subTest(elapsed=elapsed):
+                self.now = start + elapsed
+                self.app._observe(Snapshot(self.now, work, current, active, False, True, None,
+                                           distraction_is_web=current == PAGE))
+                self.assertEqual(self.app.intentional_work_since, None if since is None else start + since)
+                self.assertEqual(self.ledger.checkpoint().intentional_until, start + 900)
+                self.assertIsNone(self.app.quiz)
+                self.assert_uncharged()
+
+        self.now = start + 361
+        self.app._observe(Snapshot(self.now, work, WORK, True, True, True, None))
+        state = self.ledger.checkpoint()
+        self.assertEqual((state.intentional_until, state.intentional_note), (0, ""))
+        self.assertEqual(self.app.browse_renewals, 0)
+        self.assertIsNone(self.app.intentional_work_since)
+        self.assertEqual(self.app.distraction_resume_at, self.now)
+        self.assertEqual(self.app.ui.notices, [("刷网页提醒", "检测到已连续回到工作，已自动结束计划内刷网页。")])
+        self.assertNotIn("计划内刷网页", self.app.ui.status_text)
+        self.assertEqual(tuple(self.ledger.db.execute("SELECT trigger_type, status FROM work").fetchone()),
+                         ("focus", "pending"))
+        self.assertEqual(self.app.quiz.raw_seconds, 300)
+
+    def test_wrap_up_resets_work_timer_and_zero_disables_automatic_end(self):
+        self.app._save_manual_browse_plan(15, "", False)
+        self.app._observe(Snapshot(self.now, [], WORK, True, False, True, None))
+        self.assertEqual(self.app.intentional_work_since, self.now)
+        self.app._enter_wrap_up(notify=False)
+        self.assertIsNone(self.app.intentional_work_since)
+        self.now += 120
+        self.app._observe(Snapshot(self.now, [], WORK, True, False, True, None))
+        self.assertIsNone(self.app.intentional_work_since)
+        self.app._resume_tracking()
+        settings = self.app.settings
+        self.app.settings = replace(settings, browse_guard=replace(settings.browse_guard, auto_end_work_seconds=0))
+        for _ in range(2):
+            self.now += 120
+            self.app._observe(Snapshot(self.now, [], WORK, True, False, True, None))
+        self.assertIsNone(self.app.intentional_work_since)
+        self.assertGreater(self.ledger.checkpoint().intentional_until, self.now)
+
     def test_mute_persists_at_wrap_up_and_clears_at_day_boundary(self):
         self.app._enter_wrap_up(notify=False)
         self.app._observe(web_snapshot(self.now))
         self.choose("mute", "今晚到这里")
         self.assertEqual(self.ledger.checkpoint().browse_muted_until, datetime(2026, 12, 7, 4).timestamp())
-        self.assertEqual(self.app._browse_mute_menu_text(), "恢复刷网页守护")
+        self.assertEqual(self.app._browse_menu_text(), "刷网页提醒（已免打扰）")
         self.now += 3600
         self.app._observe(web_snapshot(self.now))
         self.assertEqual(len(self.app.ui.cards), 1)
         self.app.tracker = None
         self.app._tick()
-        self.app._toggle_intentional()
-        self.choose("continue", "读一篇文章", minutes=500)
+        self.app._save_manual_browse_plan(500, "读一篇文章", False)
+        self.assertEqual(self.ledger.checkpoint().intentional_until, datetime(2026, 12, 7, 4).timestamp())
+        note = daily_note_path(self.app.settings.journal, datetime.fromtimestamp(self.now))
+        self.assertIn("23:00 · 计划内刷网页至 04:00", note.read_text(encoding="utf-8"))
         self.now = datetime(2026, 12, 7, 4).timestamp()
         self.app.polling = True
         self.app._tick()
@@ -553,7 +619,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(context["actionable_steps"], ["核对日志"])
         self.assertEqual(context["lightweight_todos"], ["发回执", "改日程"])
         self.assertEqual(context["active_filler"], "改日程")
-        self.app._start_browse(web_snapshot(self.now), automatic=False)
+        self.app._observe(web_snapshot(self.now))
         question, _, todos, *_ = self.app.ui.cards[-1]
         self.assertEqual(todos[:2], ["🎯 主线任务 · 下一步：核对日志", "填缝中：改日程"])
         self.assertEqual(question["suggestions"], ["先做：核对日志", "填缝：改日程", "核对「主线任务」的进度"])

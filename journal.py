@@ -45,6 +45,17 @@ class TodoItem:
     steps: tuple[FocusStep, ...]
     lightweight: bool = False
 
+    def same_snapshot(self, other: "TodoItem | None") -> bool:
+        def snapshot(item: TodoItem):
+            return (
+                item.title, item.status, item.focused, item.necessity, item.lightweight,
+                item.body_end - item.line_index,
+                item.necessity_index - item.line_index if item.necessity_index is not None else None,
+                tuple((step.text, step.done, step.waiting, step.line_index - item.line_index) for step in item.steps),
+            )
+
+        return other is not None and snapshot(self) == snapshot(other)
+
     @property
     def waiting_steps(self) -> tuple[FocusStep, ...]:
         return tuple(step for step in self.steps if not step.done and step.waiting)
@@ -348,6 +359,25 @@ def _mark_focus(lines: list[str], items: tuple[TodoItem, ...], target: int | Non
         lines[index] = bom + line[:start] + marker + FOCUS_PREFIX.sub("", match[3]) + line[end:]
 
 
+def _resolve_open_target(state: FocusState, line_index: int | None, expected: TodoItem | None) -> TodoItem | None:
+    if line_index is None:
+        target = state.current
+        return target if expected is None or expected.same_snapshot(target) else None
+
+    todos = state.open_todos
+    exact = next((item for item in todos if item.line_index == line_index), None)
+    if expected is None or expected.same_snapshot(exact):
+        return exact
+
+    # The item at this line may have been completed since the snapshot.
+    at_line = next((item for item in state.items if item.line_index == line_index), None)
+    if at_line is not None and at_line.title == expected.title:
+        return None
+
+    matches = [item for item in todos if item.same_snapshot(expected)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def set_focus(settings: JournalSettings, line_index: int, when: datetime | None = None, *,
               expected: TodoItem | None = None) -> Path | None:
     now = when or datetime.now()
@@ -358,10 +388,10 @@ def set_focus(settings: JournalSettings, line_index: int, when: datetime | None 
     def edit(existing: str) -> str | None:
         lines = existing.splitlines(keepends=True)
         state = FocusState(now, _todo_items(lines, settings.todo_heading))
-        target = next((item for item in state.open_todos if item.line_index == line_index), None)
-        if target is None or (expected is not None and target != expected):
+        target = _resolve_open_target(state, line_index, expected)
+        if target is None:
             return None
-        _mark_focus(lines, state.items, line_index)
+        _mark_focus(lines, state.items, target.line_index)
         return "".join(lines)
 
     return _write(path, edit)
@@ -389,7 +419,7 @@ def append_todo(settings: JournalSettings, text: str, when: datetime | None = No
 
 def _edit_open_todo(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
                     edit: Callable[[list[str], TodoItem], bool], *, line_index: int | None = None,
-                    clear: bool = False) -> Path | None:
+                    clear: bool = False, normalize_focus: bool = True) -> Path | None:
     now = when or datetime.now()
     path = daily_note_path(settings, now)
     if path is None:
@@ -398,14 +428,13 @@ def _edit_open_todo(settings: JournalSettings, when: datetime | None, expected: 
     def update(existing: str) -> str | None:
         lines = existing.splitlines(keepends=True)
         state = FocusState(now, _todo_items(lines, settings.todo_heading))
-        current = state.current
-        target = current if line_index is None else next(
-            (item for item in state.open_todos if item.line_index == line_index), None
-        )
-        if target is None or (expected is not None and target != expected):
+        target = _resolve_open_target(state, line_index, expected)
+        if target is None:
             return None
-        keep_focus = current is not None and not (clear and current == target)
-        _mark_focus(lines, state.items, current.line_index if keep_focus else None)
+        if normalize_focus:
+            current = state.current
+            keep_focus = current is not None and not (clear and current == target)
+            _mark_focus(lines, state.items, current.line_index if keep_focus else None)
         return "".join(lines) if edit(lines, target) else None
 
     return _write(path, update)
@@ -524,6 +553,32 @@ def append_focus_step(settings: JournalSettings, text: str, when: datetime | Non
     return _edit_open_todo(settings, when, expected, edit)
 
 
+def _append_new_focus_steps(lines: list[str], current: TodoItem, steps: list[str] | tuple[str, ...],
+                            indent: str, newline: str) -> None:
+    known = {" ".join(step.text.split()).casefold() for step in current.steps}
+    additions = []
+    for step in steps:
+        clean, tagged = WAITING_TAG.subn("", " ".join(step.split()))
+        key = clean.casefold()
+        if clean and key not in known:
+            known.add(key)
+            suffix = " #等待" if tagged else ""
+            additions.append(f"{indent}- [ ] {clean}{suffix}{newline}")
+    if additions:
+        _insert_steps(lines, current.body_end, additions, newline)
+
+
+def append_focus_steps(settings: JournalSettings, steps: list[str] | tuple[str, ...], when: datetime | None = None, *,
+                       expected: TodoItem | None = None) -> Path | None:
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        fallback = NECESSITY_RE.match(lines[current.necessity_index])[1] if current.necessity_index is not None else "  "
+        _append_new_focus_steps(lines, current, steps, _step_indent(lines, current, fallback),
+                                _todo_newline(lines, current.line_index))
+        return True
+
+    return _edit_open_todo(settings, when, expected, edit, normalize_focus=False)
+
+
 def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reason: str, steps: list[str] | tuple[str, ...],
                          when: datetime | None = None, expected: TodoItem | None = None) -> Path | None:
     detail = " ".join(f"{verdict_label} — {reason}".split())
@@ -540,16 +595,7 @@ def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reaso
             content_end = match.start(2) + len(match[2].rstrip(" \t"))
             lines[detail_index] = original[:match.start(2)] + detail + original[content_end:]
         indent = _step_indent(lines, current, indent)
-        known = {" ".join(step.text.split()).casefold() for step in current.steps}
-        additions = []
-        for step in steps:
-            clean, tagged = WAITING_TAG.subn("", " ".join(step.split()))
-            if clean and clean.casefold() not in known:
-                known.add(clean.casefold())
-                suffix = " #等待" if tagged else ""
-                additions.append(f"{indent}- [ ] {clean}{suffix}{newline}")
-        if additions:
-            _insert_steps(lines, current.body_end, additions, newline)
+        _append_new_focus_steps(lines, current, steps, indent, newline)
         if current.necessity_index is None:
             if not lines[index].endswith(("\r", "\n")):
                 lines[index] += newline

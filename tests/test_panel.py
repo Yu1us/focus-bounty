@@ -455,7 +455,8 @@ class PanelTests(unittest.TestCase):
                 self.assertTrue(self.app.actions.empty())
                 review = self.widget(tk.Button, "理一下")
                 review.invoke()
-                self.assertEqual(review.cget("state"), "disabled")
+                self.assertEqual((review.cget("state"), self.widget(tk.Button, "贴步骤").cget("state")),
+                                 ("disabled", "disabled"))
                 self.assertEqual(note.read_text(encoding="utf-8"), source)
 
                 def inspect(modal):
@@ -528,9 +529,10 @@ class PanelTests(unittest.TestCase):
             stripe_area = next(w for w in second.master.winfo_children() if w.cget("cursor") == "hand2")
             stripe_area.event_generate("<Button-1>")
             self.assertEqual((second.cget("bg"), stripe_area.winfo_children()[0].cget("bg")), (PANEL_BG, PANEL_BORDER))
-            second.event_generate("<Control-space>")
+            second.event_generate("<Control-slash>")
             self.assertEqual(second.cget("bg"), PANEL_CARD)
-            second.event_generate("<Control-space>")
+            second.event_generate("<Control-Shift-KeyPress>", keycode=191)
+            self.assertEqual(second.cget("bg"), PANEL_BG)
             second.event_generate("<Down>")
             third.event_generate("<Alt-Up>")
             self.assertEqual(steps(modal), [first, third, second])
@@ -622,6 +624,91 @@ class PanelTests(unittest.TestCase):
                          + "  - [ ] 标出原文的实验参数\n")
         self.ui.close_panel()
 
+    def test_pasted_steps_refine_append_and_update_rows_in_place(self):
+        note = daily_note_path(self.app.settings.journal)
+        source = "## 今日待办\n- [ ] 🎯 修复回放\n  - 必要性: 今晚验收  \n  - [ ] 核对日志\n"
+        note.write_text(source, encoding="utf-8")
+        window = self.open_panel()
+        pasted = "- [ ] 复现卡顿\n2、记录耗时"
+        window.clipboard_clear()
+        window.clipboard_append(pasted)
+        review = self.widget(tk.Button, "理一下")
+        extract = self.widget(tk.Button, "贴步骤")
+
+        def submit_source(modal):
+            self.assertEqual(modal.title(), "从文本整理步骤")
+            self.assertEqual((review.cget("state"), extract.cget("state")), ("disabled", "disabled"))
+            editor = self.widget(tk.Text, window=modal)
+            self.assertEqual(editor.get("sel.first", "sel.last"), pasted)
+            editor.event_generate("<Control-v>")
+            self.assertEqual(editor.get("1.0", "end-1c"), pasted)
+            editor.tag_remove("sel", "1.0", "end")
+            editor.mark_set("insert", "end-1c")
+            editor.event_generate("<Return>")
+            self.assertEqual(editor.get("1.0", "end-1c"), pasted + "\n")
+            editor.event_generate("<Control-Return>")
+
+        self.run_dialog(extract.invoke, submit_source, parent=window)
+        self.assertEqual(extract.cget("state"), "disabled")
+        source = "## 随记\n新增说明\n\n" + source
+        note.write_text(source, encoding="utf-8")
+
+        def edit_steps(modal):
+            self.assertEqual(modal.title(), "整理出来的步骤")
+            first, second, feedback = [w for w in self.widgets(modal) if isinstance(w, tk.Entry)]
+            self.assertEqual((first.get(), second.get()), ("复现卡顿", "记录耗时"))
+            first.delete(0, "end")
+            first.insert(0, "以 1080p 复现卡顿")
+            second.focus_force()
+            second.event_generate("<Control-slash>")
+            feedback.focus_force()
+            modal.update()
+            feedback.insert(0, "保留分辨率")
+            self.widget(tk.Button, "重理", window=modal).invoke()
+            self.assertEqual(self.widget(tk.Button, "写入笔记", window=modal).cget("state"), "disabled")
+            self.wait_for_tk(120)
+            step, feedback = [w for w in self.widgets(modal) if isinstance(w, tk.Entry)]
+            self.assertEqual(step.get(), "以 1080p 复现卡顿")
+            self.assertEqual(note.read_text(encoding="utf-8"), source)
+            self.widget(tk.Button, "写入笔记", window=modal).invoke()
+
+        self.run_dialog(self.run_action, edit_steps, parent=window)
+        self.assertEqual(note.read_text(encoding="utf-8"), source + "  - [ ] 以 1080p 复现卡顿\n")
+        self.assertEqual(self.widget(tk.Button, "贴步骤").cget("state"), "normal")
+
+        step = self.widget(tk.Button, "□  核对日志")
+        wait = self.widget(tk.Button, "等", window=step.master)
+        window.geometry("+70+90")
+        window.update_idletasks()
+        geometry = window.geometry()
+        step.invoke()
+        self.assertIs(self.widget(tk.Button, "✓  核对日志"), step)
+        step.event_generate("<Enter>")
+        self.assertEqual((step.cget("fg"), step.cget("activeforeground"), wait.winfo_manager()), ("#8ba198", "#8ba198", ""))
+        self.assertEqual(window.geometry(), geometry)
+        step.invoke()
+        self.assertIs(self.widget(tk.Button, "□  核对日志"), step)
+        self.assertEqual((step.cget("fg"), wait.winfo_manager()), (PANEL_GREEN, "pack"))
+
+    def test_focus_ai_applies_result_after_todo_lines_shift(self):
+        note = daily_note_path(self.app.settings.journal)
+        source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 核对日志\n"
+        note.write_text(source, encoding="utf-8")
+        window = self.open_panel()
+        self.widget(tk.Button, "理一下").invoke()
+        prefix = "## 工作复盘\n\n新增复盘记录\n\n"
+        note.write_text(prefix + source, encoding="utf-8")
+
+        def adopt(modal):
+            self.assertEqual(note.read_text(encoding="utf-8"), prefix + source)
+            self.widget(tk.Button, "采纳并写入笔记", window=modal).invoke()
+
+        self.run_dialog(self.run_action, adopt, parent=window)
+        self.assertIn("  - 必要性：现在做", note.read_text(encoding="utf-8"))
+        step = "用一个最小样例复现实际问题"
+        self.assertIn(f"  - [ ] {step}", note.read_text(encoding="utf-8"))
+        self.widget(tk.Button, f"□  {step}")
+
     def test_focus_ai_discards_results_for_closed_or_edited_panel(self):
         settings = self.app.settings.journal
         note = daily_note_path(settings)
@@ -679,6 +766,35 @@ class PanelTests(unittest.TestCase):
         self.assertIn("- [x] 修复回放\n  - [x] 验证帧率", text)
         self.assertIn("- **聚焦目标**：修复回放 · 下一步：验证帧率", text)
 
+    def test_quiz_result_completes_focus_when_review_moves_todo_lines(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        note.write_text("## 工作复盘\n\n## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 验证帧率\n", encoding="utf-8")
+        now = time()
+        block = build_block([Span(now - 180, now, Context("Code.exe", "回放", "work"))])
+        self.app._start_block(block, "focus")
+        snapshot = self.app.quiz.focus.current
+        self.run_action()
+        window = self.ui._quiz_window
+        self.widget(tk.Text, window=window).insert("1.0", "回放从 40 FPS 提升至 60 FPS")
+        self.widget(tk.Button, "提交答案", window=window).invoke()
+        self.run_action()
+        self.run_action()
+
+        self.assertEqual(window.title(), "工作区块已入账")
+        self.assertGreater(read_focus_state(settings).current.line_index, snapshot.line_index)
+        summary = self.widget(tk.Label, "🎯 修复回放 · 下一步：验证帧率", window=window)
+        self.widget(tk.Button, "✓ 勾选「当前子步」", window=window).invoke()
+        feedback = self.widget(tk.Label, "已勾选当前子步。", window=window)
+        self.assertEqual(summary.cget("text"), "🎯 修复回放")
+        self.assertTrue(read_focus_state(settings).current.steps[0].done)
+        self.widget(tk.Button, "✓ 完成当前焦点", window=window).invoke()
+        self.assertEqual(feedback.cget("text"), "已完成当前焦点。")
+        self.assertIsNone(read_focus_state(settings).current)
+        text = note.read_text(encoding="utf-8")
+        self.assertLess(text.index("· 专注复盘"), text.index("## 今日待办"))
+        self.assertIn("- [x] 修复回放\n  - [x] 验证帧率\n", text)
+
     def test_result_stale_actions_are_safe_and_drift_can_switch_focus(self):
         settings = self.app.settings.journal
         note = daily_note_path(settings)
@@ -702,20 +818,28 @@ class PanelTests(unittest.TestCase):
     def test_distraction_and_browse_prioritize_focus_next_step(self):
         settings = self.app.settings.journal
         daily_note_path(settings).write_text("## 今日待办\n- [ ] 其他待办\n- [ ] 🎯 修复回放\n  - [ ] 验证帧率\n", encoding="utf-8")
-        self.app.windows.return_to_work = lambda *args, **kwargs: True
+        returned = []
+        self.app.windows.return_to_work = lambda *args, **kwargs: returned.append(kwargs["fallback_app"])
         now = time()
         block = build_block([Span(now - 180, now, Context("Code.exe", "其他轨迹", "work"))])
-        quiz = Quiz("分心拉回", block.trace, recall=Recall("distraction", block))
+        quiz = Quiz("分心拉回", block.trace, recall=Recall("distraction", block, work_app="Code.exe"))
         self.app._start_quiz(quiz)
         self.run_action()
         window = self.ui._quiz_window
         self.widget(tk.Label, "🎯 修复回放 · 下一步：验证帧率", window=window)
-        start = self.widget(tk.Button, "先核对「验证帧率」的现状", window=window)
-        start.invoke()
+        step = "先核对「验证帧率」的现状"
+        self.widget(tk.Button, step, window=window).invoke()
         self.widget(tk.Button, "提交并切回工作", window=window).invoke()
         self.run_action()
-        self.widget(tk.Label, "验证帧率 · 起步：", window=self.ui._anchor_window)
-        self.run_action()
+        self.assertEqual(returned, ["Code.exe"])
+        self.assertTrue(quiz.silent_grading)
+        self.assertEqual(self.app.followup.next_step, step)
+        self.assertEqual(self.ui.root.winfo_children(), [])
+        with self.assertLogs("ui_popup", "INFO") as notices:
+            self.run_action()
+        self.assertIn("拉回验收 | 得分 90", notices.output[0])
+        self.assertIsNone(self.app.quiz)
+        self.assertEqual(self.ui.root.winfo_children(), [])
 
         quiz = Quiz("分心拉回", block.trace, recall=Recall("distraction", block))
         self.app._start_quiz(quiz)
@@ -726,12 +850,46 @@ class PanelTests(unittest.TestCase):
 
         page = Context("chrome.exe", "测试视频", "distraction", "chrome", "测试视频", "https://example.test/video")
         snapshot = Snapshot(datetime.now().timestamp(), [], page, True, False, True, None, [], now - 200, True)
-        self.app._start_browse(snapshot, automatic=False)
+        self.app.windows.current_foreground = lambda browser: None
+        self.app._observe(snapshot)
         self.run_action()
         window = self.ui._browse_window
         chip = self.widget(tk.Button, "🎯 修复回放 · 下一步：验证帧率", window=window)
         self.assertEqual(chip.master.grid_info()["row"], 0)
         self.assertIn("验证帧率", self.widget(tk.Label, "测试视频", window=window).cget("text"))
+
+    def test_distraction_followup_reminds_and_ends_after_cumulative_work(self):
+        triggers = replace(self.app.settings.triggers, warmup_seconds=45, followup_seconds=15)
+        self.app.settings = replace(self.app.settings, triggers=triggers)
+        work = Context("Code.exe", "工作文件", "work")
+        page = Context("chrome.exe", "测试视频", "distraction", "chrome", "测试视频", "https://example.test/video")
+        now = time()
+        spans = [Span(now - 600, now, work)]
+        block = build_block(spans)
+        recall = Recall("distraction", block, work_app=work.app, work_title=work.title)
+        self.app._start_distraction_followup(Quiz("分心拉回", block.trace, recall=recall), "核对日志", is_user_step=True)
+        followup = self.app.followup
+        first_work = Snapshot(followup.last_observed_at + 20, spans, work, True, False, True, None)
+        self.app._observe(first_work)
+        self.assertEqual(followup.work_accum, 20)
+        self.app._observe(replace(first_work, now=first_work.now + 15, current=page,
+                                  distraction_since=first_work.now, distraction_is_web=True))
+        self.assertTrue(self.app.followup_open)
+        self.assertGreater(self.ledger.checkpoint().deduction, 0)
+        window = self.ui._quiz_window
+        self.widget(tk.Label, "核对日志", window=window)
+        returned = []
+        self.app.windows.return_to_work = lambda *args, **kwargs: returned.append(kwargs["fallback_title"])
+        self.widget(tk.Button, "一键切回工作", window=window).invoke()
+        self.assertEqual(returned, [work.title])
+        self.assertFalse(self.app.followup_open)
+        self.assertEqual(self.ui.root.winfo_children(), [])
+
+        resumed_at = followup.last_observed_at
+        self.app._observe(replace(first_work, now=resumed_at + 24))
+        self.assertIs(self.app.followup, followup)
+        self.app._observe(replace(first_work, now=resumed_at + 25))
+        self.assertIsNone(self.app.followup)
 
     def test_disabled_and_failed_todo(self):
         self.app.settings = replace(self.app.settings, journal=JournalSettings(), panel=PanelSettings(""))
@@ -776,11 +934,13 @@ class PanelTests(unittest.TestCase):
         self.widget(tk.Label, "等待：等 CI", window=anchor)
 
         ready = self.widget(tk.Button, "□  核对日志")
-        self.widget(tk.Button, "等", window=ready.master).invoke()
+        wait = self.widget(tk.Button, "等", window=ready.master)
+        wait.invoke()
         self.widget(tk.Label, "主线等待推进中")
         self.assertIsNone(read_focus_state(settings).current.next_step)
-        ready = self.widget(tk.Button, "⏳  核对日志")
-        self.widget(tk.Button, "恢复", window=ready.master).invoke()
+        self.assertIs(self.widget(tk.Button, "⏳  核对日志"), ready)
+        self.assertEqual(wait.cget("text"), "恢复")
+        wait.invoke()
         self.widget(tk.Button, "⏳  等 CI").invoke()
         self.widget(tk.Button, "✓  等 CI")
         self.assertIsNone(self.ui._gap_window)
@@ -848,18 +1008,22 @@ class PanelTests(unittest.TestCase):
         note.write_text(moved, encoding="utf-8")
         self.widget(tk.Button, "结束等待", window=self.ui._gap_window).invoke()
         self.run_action()
-        self.assertEqual(note.read_text(encoding="utf-8"), moved)
-        self.widget(tk.Button, "结束等待", window=self.ui._gap_window).invoke()
-        self.run_action()
+        resumed = moved.replace("等构建 #等待", "等构建")
+        self.assertEqual(note.read_text(encoding="utf-8"), resumed)
         self.widget(tk.Label, "此刻可做：等构建", window=self.ui._gap_window)
+
+        edited = resumed.replace("等单测", "等回归")
+        note.write_text(edited, encoding="utf-8")
+        self.widget(tk.Button, "完成等待", window=self.ui._gap_window).invoke()
+        self.run_action()
+        self.assertEqual(note.read_text(encoding="utf-8"), edited)
         self.widget(tk.Button, "完成等待", window=self.ui._gap_window).invoke()
         self.run_action()
         self.assertIsNone(self.ui._gap_window)
-        self.assertEqual(note.read_text(encoding="utf-8"), moved.replace("等构建 #等待", "等构建").replace(
-            "[ ] 等单测 #等待", "[x] 等单测"))
+        self.assertEqual(note.read_text(encoding="utf-8"), edited.replace("[ ] 等回归 #等待", "[x] 等回归"))
         self.assertEqual(read_focus_state(settings).current.title, "修复回放")
 
-    def test_gap_bar_snooze_drag_and_warmup_restore(self):
+    def test_gap_bar_snooze_drag_and_restore(self):
         settings = self.app.settings.journal
         note = daily_note_path(settings)
         source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 等构建 #等待\n  - [ ] 核对日志\n"
@@ -882,29 +1046,17 @@ class PanelTests(unittest.TestCase):
         self.assertEqual((anchor.winfo_x(), anchor.winfo_y()), (x - 10, y + 35))
 
         self.ui.close_panel()
-        finished = []
-        self.ui.show_anchor_bar("核对日志", 1, on_finish=lambda: finished.append(True))
-        self.assertTrue(self.ui.anchor_bar_visible())
-        self.assertIsNone(self.ui._gap_window)
-        self.app._sync_gap_anchor()
-        self.assertIsNone(self.ui._gap_window)
-        self.ui.update_anchor_status("后台评阅完成")
-        self.assertEqual(self.ui._anchor_status_var.get(), "后台评阅完成")
-        self.wait_for_tk(3800)
-        self.run_action()
-        self.assertEqual(finished, [True])
-        self.assertFalse(self.ui.anchor_bar_visible())
-        anchor = self.ui._gap_window
         self.widget(tk.Label, "等待：等构建（共 2 步）", window=anchor)
-        self.assertEqual((anchor.winfo_x(), anchor.winfo_y()), (x - 10, y + 35))
 
         note.write_text(source.replace(" #等待", ""), encoding="utf-8")
         self.app._sync_gap_anchor()
-        self.ui.show_anchor_bar("核对日志", 180)
+        self.assertIsNone(self.ui._gap_window)
         note.write_text(source, encoding="utf-8")
-        self.ui.close_anchor_bar()
-        self.run_action()
-        self.widget(tk.Label, "等待：等构建", window=self.ui._gap_window)
+        self.app._sync_gap_anchor()
+        restored = self.ui._gap_window
+        self.ui.root.update_idletasks()
+        self.widget(tk.Label, "等待：等构建", window=restored)
+        self.assertEqual((restored.winfo_x(), restored.winfo_y()), (x - 10, y + 35))
 
     def test_waiting_only_result_keeps_the_primary_focus_open(self):
         settings = self.app.settings.journal
@@ -921,7 +1073,13 @@ class PanelTests(unittest.TestCase):
     def test_actions_close_first_and_use_existing_app_operations(self):
         settled = []
         self.app._manual_settlement = lambda *, wrap_up=False: settled.append(wrap_up)
-        self.open_panel().focus_get().event_generate("<Control-KeyPress-1>")
+        window = self.open_panel()
+        for index, title in enumerate(("立即结算", "刷网页提醒", "打开今日日记", "兑换奖励", "日常奖励加分", "PC 外超刷补扣")):
+            with self.subTest(title=title):
+                button = self.widget(tk.Button, f"{index + 1}  {title}")
+                layout = button.grid_info()
+                self.assertEqual((layout["row"], layout["column"]), divmod(index, 2))
+        window.focus_get().event_generate("<Control-KeyPress-1>")
         self.assertIsNone(self.ui._panel_window)
         self.run_action()
         self.assertEqual(settled, [False])
@@ -935,19 +1093,11 @@ class PanelTests(unittest.TestCase):
         self.run_action()
         self.assertFalse(self.app._is_paused())
 
-        self.app._background = lambda task, complete, failure: complete(task())
         self.open_panel().focus_get().event_generate("<Alt-KeyPress-2>")
         self.run_action()
-        self.assertTrue(self.app.browse_open)
+        self.assertEqual(self.ui._browse_manager_window.title(), "刷网页提醒")
         self.assertIsNone(self.ui._panel_window)
-        self.app._close_browse()
-
-        window = self.open_panel()
-        window.focus_get().event_generate("<Tab>")
-        self.ui.root.update()
-        window.focus_get().event_generate("<KeyPress-3>")
-        self.run_action()
-        self.assertGreater(self.app.checkpoint.browse_muted_until, time())
+        self.widget(tk.Button, "关闭", window=self.ui._browse_manager_window).invoke()
 
         calls = []
 
@@ -983,6 +1133,36 @@ class PanelTests(unittest.TestCase):
         self.run_action()
         self.assertTrue(self.app.quit)
 
+    def test_open_today_journal_creates_file_and_reports_errors(self):
+        when = datetime(2026, 12, 8, 13)
+        self.enterContext(patch("main.time", return_value=when.timestamp()))
+        journal = JournalSettings(True, self.folder / "Obsidian", filename_format="%Y/%m/%d.md")
+        self.app.settings = replace(self.app.settings, journal=journal)
+        path = daily_note_path(journal, when)
+        notices = []
+        self.ui.notify = lambda title, message: notices.append((title, message))
+        with patch("main.os.startfile") as startfile:
+            self.open_panel().focus_get().event_generate("<Control-KeyPress-3>")
+            self.assertIsNone(self.ui._panel_window)
+            self.run_action()
+            startfile.assert_called_once_with(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), "")
+
+            path.write_text("今天的记录\n", encoding="utf-8")
+            startfile.side_effect = OSError("没有关联的默认应用")
+            self.app._open_today_journal()
+            self.assertIn("无法打开今日日记", notices[-1][1])
+            self.assertIn("没有关联的默认应用", notices[-1][1])
+            self.assertEqual(path.read_text(encoding="utf-8"), "今天的记录\n")
+
+            startfile.reset_mock()
+            self.app.settings = replace(self.app.settings, journal=JournalSettings())
+            self.open_panel()
+            self.widget(tk.Button, "3  打开今日日记").invoke()
+            self.run_action()
+            startfile.assert_not_called()
+        self.assertEqual(notices[-1], ("打开今日日记", "启用 Obsidian 日记后即可打开今日日记。"))
+
     def test_open_panel_refreshes_tracking_balance_and_labels(self):
         window = self.open_panel()
         balance = self.widget(tk.Label, "可用余额")
@@ -995,11 +1175,13 @@ class PanelTests(unittest.TestCase):
         self.wait_for_tk(550)
         self.run_action()
         self.assertIs(self.ui._panel_window, window)
-        self.assertIn("区块 12.5 分钟", self.widget(tk.Label, "有意继续至").cget("text"))
+        self.assertEqual(self.widget(tk.Label, "区块 12.5 分钟").cget("text"), "区块 12.5 分钟")
+        self.assertIn("剩 15 分", self.widget(tk.Label, "计划内刷网页至").cget("text"))
+        self.widget(tk.Label, "刷网页提醒已免打扰（至")
         self.assertIn("-2.50", balance.cget("text"))
         self.assertIn(self.app.settings.reward_unit, balance.cget("text"))
         self.assertNotEqual(balance.cget("fg"), positive_color)
-        for label in ("1  立即结算", "今日收工（结算后生效）", "结束有意继续（至", "恢复刷网页守护"):
+        for label in ("1  立即结算", "今日收工（结算后生效）", "2  计划内刷网页（至", "3  打开今日日记"):
             with self.subTest(label=label):
                 self.widget(tk.Button, label)
         self.app._enter_wrap_up(notify=False)
@@ -1010,6 +1192,149 @@ class PanelTests(unittest.TestCase):
         self.widget(tk.Label, "ActivityWatch 离线")
         self.widget(tk.Button, "1  立即结算（已收工）")
         self.widget(tk.Button, "恢复计时（已收工）")
+
+    def test_panel_can_end_and_restore_browse_status_without_losing_focus(self):
+        now = datetime(2026, 12, 8, 7, 54).timestamp()
+        self.enterContext(patch("main.time", return_value=now))
+        panel_clock = self.enterContext(patch("ui_popup.monotonic", return_value=10.0))
+        muted = self.app._next_day_boundary(now)
+        self.app._save_browse_state(replace(self.app.checkpoint, intentional_until=now + 61,
+                                            intentional_note="看完这一集\n" + "收尾" * 20, browse_muted_until=muted))
+        window = self.open_panel()
+        plan = self.widget(tk.Label, "计划内刷网页至 07:55（剩 2 分）")
+        note = self.widget(tk.Label, "目标：看完这一集")
+        self.assertTrue(note.cget("text").endswith("…"))
+        self.assertNotIn("\n", note.cget("text"))
+        self.widget(tk.Label, "刷网页提醒已免打扰（至 04:00）")
+
+        end = self.widget(tk.Button, "结束")
+        end.focus_force()
+        end.invoke()
+        self.run_action()
+        self.wait_for_tk(280)
+        self.assertIs(self.ui._panel_window, window)
+        self.assertIs(window.focus_get().winfo_toplevel(), window)
+        self.assertFalse(plan.winfo_ismapped())
+        self.widget(tk.Label, "已结束计划内刷网页，今晚仍免打扰")
+        self.widget(tk.Button, "2  刷网页提醒（已免打扰）")
+        self.assertEqual(self.ledger.checkpoint().intentional_until, 0)
+
+        restore = self.widget(tk.Button, "恢复")
+        restore.focus_force()
+        self.ui.root.update()
+        restore.event_generate("<Return>")
+        while not self.app.actions.empty():
+            self.run_action()
+        self.wait_for_tk(280)
+        self.assertIs(self.ui._panel_window, window)
+        self.assertIs(window.focus_get().winfo_toplevel(), window)
+        feedback = self.widget(tk.Label, "已恢复刷网页提醒")
+        self.assertTrue(feedback.winfo_ismapped())
+        self.assertFalse(restore.winfo_ismapped())
+        self.assertEqual(self.widget(tk.Button, "2  刷网页提醒").cget("text"), "2  刷网页提醒")
+        self.assertEqual(self.ledger.checkpoint().browse_muted_until, 0)
+
+        panel_clock.return_value = 14.0
+        self.wait_for_tk(550)
+        self.run_action()
+        self.ui.root.update_idletasks()
+        self.assertFalse(feedback.winfo_ismapped())
+        self.assertIs(self.ui._panel_window, window)
+
+    def test_browse_manager_keeps_plan_and_mute_controls_open_with_feedback(self):
+        when = datetime(2026, 12, 8, 3, 10)
+        now = when.timestamp()
+        clock = self.enterContext(patch("main.time", return_value=now))
+        with patch.object(self.app.llm, "generate_browse_checkin", side_effect=AssertionError("管理弹层无需 AI")) as llm:
+            self.open_panel()
+            self.widget(tk.Button, "2  刷网页提醒").invoke()
+            self.run_action()
+            self.ui.root.update()
+            window = self.ui._browse_manager_window
+            self.assertTrue(window.attributes("-topmost"))
+            self.assertEqual(window.title(), "刷网页提醒")
+            self.widget(tk.Label, "正常提醒中（非工作或收工时连续刷网页满 3 分钟触发）", window=window)
+
+            def click(text):
+                self.widget(tk.Button, text, window=window).invoke()
+                self.run_action()
+                window.update()
+                self.assertIs(self.ui._browse_manager_window, window)
+
+            goal = self.widget(ttk.Entry, window=window)
+            self.assertEqual(goal.get(), "")
+            click("开始计划内刷网页")
+            self.widget(tk.Label, "已开始计划内刷网页（至 03:25）", window=window)
+            self.assertEqual(self.ledger.checkpoint().intentional_note, "")
+
+            clock.return_value += 60
+            goal.insert(0, "看完这一集")
+            self.widget(tk.Button, "30分", window=window).invoke()
+            self.app.intentional_work_since = now
+            click("更新计划")
+            self.widget(tk.Label, "已更新计划内刷网页（至 03:41）", window=window)
+            self.assertIsNone(self.app.intentional_work_since)
+            self.assertEqual(self.ledger.checkpoint().intentional_note, "看完这一集")
+
+            goal.delete(0, "end")
+            goal.insert(0, "看完当前片段")
+            click("+15分")
+            self.widget(tk.Label, "已延长计划内刷网页（至 03:56）", window=window)
+            click("+15分")
+            self.assertEqual(self.ledger.checkpoint().intentional_until, datetime(2026, 12, 8, 4).timestamp())
+            self.assertEqual(self.ledger.checkpoint().intentional_note, "看完当前片段")
+            goal.event_generate("<Escape>")
+            self.assertIsNone(self.ui._browse_manager_window)
+
+            self.open_panel()
+            self.widget(tk.Button, "管理").invoke()
+            self.run_action()
+            self.ui.root.update()
+            window = self.ui._browse_manager_window
+            goal = self.widget(ttk.Entry, window=window)
+            self.assertEqual(goal.get(), "看完当前片段")
+            self.widget(tk.Label, "计划内刷网页至 04:00（剩 49 分）", window=window)
+
+            self.app.browse_renewals = 2
+            click("提前结束")
+            self.widget(tk.Label, "已结束计划内刷网页，恢复提醒", window=window)
+            self.assertEqual((self.ledger.checkpoint().intentional_until, goal.get()), (0, ""))
+            self.assertEqual(self.app.browse_renewals, 0)
+            self.assertEqual(self.app.distraction_resume_at, clock.return_value)
+            self.assertEqual(self.app.browse_cooldown_until, clock.return_value + 15 * 60)
+
+            click("今晚免打扰")
+            self.widget(tk.Label, "今晚免打扰中（至 04:00 自动恢复）", window=window)
+            self.widget(tk.Label, "已开启今晚免打扰（至 04:00）", window=window)
+            click("恢复刷网页提醒")
+            self.widget(tk.Label, "已恢复刷网页提醒", window=window)
+            self.assertEqual(self.ledger.checkpoint().browse_muted_until, 0)
+
+            goal.insert(0, " 读完第三页 ")
+            click("开始计划内刷网页")
+            self.assertEqual(self.ledger.checkpoint().intentional_note, "读完第三页")
+            self.assertIsNone(self.ui._browse_window)
+            llm.assert_not_called()
+        journal_text = daily_note_path(self.app.settings.journal, when).read_text(encoding="utf-8")
+        for line in ("计划内刷网页 15 分钟", "计划内刷网页 30 分钟", "计划内刷网页至 04:00", "读完第三页"):
+            self.assertIn(line, journal_text)
+
+    def test_browse_manager_mute_closes_automatic_reminder(self):
+        now = time()
+        page = Context("chrome.exe", "测试视频", "distraction", "chrome", "测试视频", "https://example.test/video")
+        self.app.windows.current_foreground = lambda browser: None
+        self.app._observe(Snapshot(now, [], page, True, False, True, None, [], now - 200, True))
+        self.run_action()
+        self.assertIsNotNone(self.ui._browse_window)
+
+        self.app._show_browse_manager()
+        window = self.ui._browse_manager_window
+        self.widget(tk.Button, "今晚免打扰", window=window).invoke()
+        self.run_action()
+        self.assertIsNone(self.app.browse_prompt)
+        self.assertIsNone(self.ui._browse_window)
+        self.assertIs(self.ui._browse_manager_window, window)
+        self.widget(tk.Label, "已开启今晚免打扰", window=window)
 
     def test_settle_now_credits_block_without_pausing_tracking(self):
         notices = []
@@ -1128,9 +1453,12 @@ class PanelTests(unittest.TestCase):
         self.ui.root.update()
         window = self.ui._browse_window
         self.assertIsNotNone(window)
+        self.assertEqual(window.title(), "刷网页提醒")
+        self.widget(tk.Label, "刷网页提醒", window=window)
+        self.widget(tk.Label, "Ctrl+Enter 计划内刷网页", window=window)
         self.assertFalse(any(isinstance(w, ttk.Button) or isinstance(w, ttk.Combobox) for w in self.widgets(window)))
         self.assertFalse(self.widget(ttk.Scrollbar, window=window).winfo_ismapped())
-        self.widget(tk.Button, "有意继续", window=window).invoke()
+        self.widget(tk.Button, "计划内刷网页", window=window).invoke()
         self.assertEqual(results, [])
         self.assertEqual(self.widget(tk.Label, "请先点选一条", window=window).cget("fg"), "#a13525")
 
@@ -1141,7 +1469,8 @@ class PanelTests(unittest.TestCase):
         todo_chip.invoke()
         self.assertEqual(todo_chip.cget("highlightbackground"), "#174b41")
         self.widget(tk.Button, "30分", window=window).invoke()
-        self.widget(tk.Button, "有意继续", window=window).invoke()
+        self.widget(tk.Label, "Ctrl+Enter 计划内刷网页", window=window)
+        self.widget(tk.Text, window=window).event_generate("<Control-Return>")
         self.assertIsNone(self.ui._browse_window)
         self.assertEqual(results, [("continue", 30, "看学长论文找目标")])
 

@@ -8,6 +8,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from hashlib import blake2s
 import logging
 from logging.handlers import RotatingFileHandler
+from math import ceil
+import os
 from pathlib import Path
 from queue import Queue
 import re
@@ -24,13 +26,13 @@ from config import DEFAULT_CONFIG, Settings, load_config
 from focus import (Block, LongAwaySplit, build_block, find_long_away_split, logical_day, logical_day_start,
                    recall_penalty, split_by_day)
 from hotkey import HotkeyListener
-from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, read_daily_context_excerpt,
-                     read_focus_state, toggle_focus_step, toggle_focus_step_waiting)
+from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, daily_note_path,
+                     read_daily_context_excerpt, read_focus_state, toggle_focus_step, toggle_focus_step_waiting)
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
 from llm_client import NOISE_TITLES, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
-from ui_popup import FOCUS_WRITE_ERROR, TITLE, BrowseAction, Desktop, FocusRefinement, LongAwayAction
+from ui_popup import BROWSE_TITLE, FOCUS_WRITE_ERROR, TITLE, BrowseAction, BrowseStatus, Desktop, FocusRefinement, LongAwayAction
 from window_control import WindowController, WindowRef
 
 
@@ -80,7 +82,6 @@ class BrowsePrompt:
     trace: list[dict[str, str | float]]
     context: str
     banner: str
-    automatic: bool
 
 
 def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
@@ -151,7 +152,6 @@ class App:
         self.ui.activate_window = self.windows.activate
         self.checkpoint = ledger.checkpoint() if monitoring else None
         self.actions: Queue[Callable[[], None]] = Queue()
-        self.ui.on_anchor_closed = lambda: self.actions.put(self._sync_gap_anchor)
         self.active_filler: TodoItem | None = None
         self._filler_title_count = 0
         self._gap_day = datetime.fromtimestamp(time()).date()
@@ -183,6 +183,7 @@ class App:
         self.browse_open = False
         self.browse_cooldown_until = 0.0
         self.browse_renewals = 0
+        self.intentional_work_since: float | None = None
         self.distraction_resume_at = 0.0
         self.exit_code = 0
         self.timer: str | None = None
@@ -219,8 +220,8 @@ class App:
                 (self._settle_menu_text, self._settle_now),
                 (self._wrap_up_menu_text, self._toggle_wrap_up),
                 ("记一条待办...", self._add_todo),
-                (self._intentional_menu_text, self._toggle_intentional),
-                (self._browse_mute_menu_text, self._toggle_browse_mute),
+                (self._browse_menu_text, self._show_browse_manager),
+                ("打开今日日记", self._open_today_journal),
                 None,
                 ("积分账本", ledger_submenu),
                 ("查看统计", self._show_stats),
@@ -339,6 +340,7 @@ class App:
 
         def failure(error):
             self.polling = False
+            self.intentional_work_since = None
             message = str(error) if isinstance(error, AWError) else "ActivityWatch 事件读取失败，正在重连"
             if self.manual:
                 log.warning("手动结算等待 ActivityWatch 失败 | %s", message)
@@ -396,24 +398,22 @@ class App:
         if self.checkpoint.anchor < cutoff:
             self.ledger.advance_anchor(self.checkpoint, cutoff)
             self.checkpoint = replace(self.checkpoint, anchor=cutoff, deduction=0)
-        self._clear_followup(close_anchor=True)
+        self._clear_followup()
         self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= cutoff), maxlen=4)
         return replace(snapshot, work=current_work)
 
-    def _clear_followup(self, *, close_anchor: bool = False) -> None:
+    def _clear_followup(self) -> None:
         self.followup = None
         if self.followup_open:
             self.followup_open = False
             self.ui.close_quiz_window()
-        if close_anchor:
-            self.ui.close_anchor_bar()
 
     def _observe_followup(self, snapshot: Snapshot, block: Block | None, progress: float) -> bool:
         fu = self.followup
         if fu is None:
             return False
         if not block or progress <= 0:
-            self._clear_followup(close_anchor=False)
+            self._clear_followup()
             return False
         dt = max(0.0, min(snapshot.now - fu.last_observed_at, self.settings.poll_seconds * 3))
         fu.last_observed_at = snapshot.now
@@ -474,11 +474,6 @@ class App:
             )
             self.ui.close_quiz_window()
             self.followup_open = False
-            self.ui.show_anchor_bar(
-                self._recall_anchor(fu.next_step, is_user_step=fu.is_user_step),
-                self.settings.triggers.warmup_seconds,
-                status="已切回工作，先坚持几分钟进入状态",
-            )
             if self.followup is fu:
                 if fu.attempts >= max_attempts:
                     self.followup = None
@@ -558,6 +553,7 @@ class App:
             if until <= cutoff or (self._is_paused(now) and not self._browse_allowed(now)):
                 until = 0.0
                 self.browse_renewals = 0
+                self.intentional_work_since = None
         if muted != checkpoint.browse_muted_until or until != checkpoint.intentional_until:
             self._save_browse_state(replace(checkpoint, browse_muted_until=muted, intentional_until=until,
                                             intentional_note=checkpoint.intentional_note if until else ""))
@@ -568,30 +564,47 @@ class App:
             text = self._pause_status_text()
             if self.aw_problem:
                 text += f" · {self.aw_problem}"
-        if self.checkpoint.intentional_until > now:
-            text = f"有意继续至 {datetime.fromtimestamp(self.checkpoint.intentional_until):%H:%M} · {text}"
         return text
 
     def _tracking_status(self, text: str | None = None, now: float | None = None) -> None:
         if text is not None:
             self.tracking_text = text
-        self.ui.status(self._tracking_label(time() if now is None else now))
+        now = time() if now is None else now
+        status = self._tracking_label(now)
+        until = self.checkpoint.intentional_until
+        if until > now:
+            status = f"计划内刷网页至 {datetime.fromtimestamp(until):%H:%M} · {status}"
+        self.ui.status(status)
 
     def _observe_browse(self, snapshot: Snapshot, progress: float) -> bool:
         now = snapshot.now
         web = snapshot.active and snapshot.distraction_is_web
         allowed = self._browse_allowed(now)
         if self.browse_prompt is not None:
-            if self.browse_prompt.automatic and (not allowed or (not self.browse_open and not web)):
+            if not allowed or (not self.browse_open and not web):
                 self._close_browse()
             if self.browse_prompt is not None:
                 return True
         until = self.checkpoint.intentional_until
         if until > now:
-            return True
+            threshold = self.settings.browse_guard.auto_end_work_seconds
+            if (threshold <= 0 or self._is_paused(now) or not snapshot.active
+                    or snapshot.current is None or snapshot.current.kind != "work"):
+                self.intentional_work_since = None
+                return True
+            if self.intentional_work_since is None:
+                self.intentional_work_since = now
+                return True
+            if now - self.intentional_work_since < threshold:
+                return True
+            self._clear_browse_plan(now)
+            self.ui.notify(BROWSE_TITLE, "检测到已连续回到工作，已自动结束计划内刷网页。")
+            self._tracking_status(now=now)
+            return False
         if until:
             note = self.checkpoint.intentional_note
             self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
+            self.intentional_work_since = None
             self.distraction_resume_at = until
             if allowed and web:
                 self.browse_renewals += 1
@@ -612,14 +625,14 @@ class App:
         self.browse_open = False
         self.ui.close_browse_guard()
 
-    def _start_browse(self, snapshot: Snapshot | None, *, automatic: bool = True, progress: float = 0.0,
+    def _start_browse(self, snapshot: Snapshot, *, progress: float = 0.0,
                       renewal_note: str | None = None) -> None:
-        now = snapshot.now if snapshot is not None else time()
+        now = snapshot.now
         trace: list[dict[str, str | float]] = []
         banner = []
         context = []
         distraction_window = None
-        if snapshot is not None and snapshot.active and snapshot.distraction_is_web and snapshot.current is not None:
+        if snapshot.active and snapshot.distraction_is_web and snapshot.current is not None:
             current = snapshot.current
             trace = [item for item in snapshot.distraction_trace if item["url"]]
             title = (current.page_title or current.title)[:240]
@@ -636,16 +649,13 @@ class App:
             banner.append(leisure)
             context.append(leisure)
         if renewal_note is not None:
-            banner.insert(0, "上一轮有意继续已到时间")
+            expired = "上一轮计划内刷网页已到时间"
+            banner.insert(0, expired)
             previous = " ".join(renewal_note.split())
-            context.append(f"上一轮有意继续已到期，此前写下：{previous}" if previous else "上一轮有意继续已到期")
-        if self._is_paused(now):
-            context.append("当前处于今日收工状态")
-        if automatic and not self._is_paused(now):
-            context.append("当前仍有未结算工时" if progress > 0 else "当前尚未开始工作区块")
-        if not automatic:
-            context.append("从托盘主动安排一段休息")
-        prompt = BrowsePrompt(trace, " · ".join(context), " · ".join(banner or context), automatic)
+            context.append(f"{expired}，此前写下：{previous}" if previous else expired)
+        work_state = "当前仍有未结算工时" if progress > 0 else "当前尚未开始工作区块"
+        context.append("当前处于今日收工状态" if self._is_paused(now) else work_state)
+        prompt = BrowsePrompt(trace, " · ".join(context), " · ".join(banner or context))
         self.browse_prompt = prompt
         state = read_focus_state(self.settings.journal, datetime.fromtimestamp(now))
         focus = state.current
@@ -663,7 +673,7 @@ class App:
         def generated(question: Question) -> None:
             if self.browse_prompt is not prompt:
                 return
-            if automatic and self.monitoring:
+            if self.monitoring:
                 latest = self.latest
                 if (not self._browse_allowed(time()) or latest is None or latest.current is None
                         or not latest.active or not latest.distraction_is_web
@@ -711,14 +721,10 @@ class App:
         now = time()
         label = "收尾切换"
         if action == "continue":
-            duration = min(minutes * 60, self._next_day_boundary(now) - now)
-            until = now + duration
-            self._save_browse_state(replace(self.checkpoint, intentional_until=until, intentional_note=answer))
-            self._dismiss_distraction_quiz()
-            self._clear_followup(close_anchor=True)
-            label = f"有意继续 {minutes} 分钟" if duration == minutes * 60 else f"有意继续至 {datetime.fromtimestamp(until):%H:%M}"
+            until = self._set_browse_plan(now, minutes, answer)
+            label = self._browse_plan_label(now, until, minutes)
         if action == "mute":
-            self._save_browse_state(replace(self.checkpoint, browse_muted_until=self._next_day_boundary(now)))
+            self._set_browse_muted(now, True)
             label = "今晚免打扰"
         if action == "finish" and work is not None and self.windows.return_to_work(work, distraction):
             label = "切回工作"
@@ -782,7 +788,7 @@ class App:
                 split.block, "long_away", ratio, self.checkpoint, next_anchor=split.gap_end, comment=comment
             )
             self.checkpoint = replace(self.checkpoint, anchor=split.gap_end, deduction=0)
-            self._clear_followup(close_anchor=True)
+            self._clear_followup()
             self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= split.gap_end), maxlen=4)
             self.latest = None
             self.next_poll = 0
@@ -801,11 +807,11 @@ class App:
         was_in_leisure = self.leisure_session is not None
         leisure = self._observe_leisure(snapshot)
         if leisure:
-            if self.browse_prompt is not None and self.browse_prompt.automatic:
+            if self.browse_prompt is not None:
                 self._close_browse()
             if not was_in_leisure:
                 self._dismiss_distraction_quiz()
-                self._clear_followup(close_anchor=True)
+                self._clear_followup()
         self.latest = snapshot
         if self._is_paused(snapshot.now):
             self.capture_paused.set()
@@ -990,15 +996,17 @@ class App:
         journal = self.settings.journal
         self.ui.toggle_panel(
             ((self._settle_menu_text, self._settle_now),
-             (self._intentional_menu_text, self._toggle_intentional),
-             (self._browse_mute_menu_text, self._toggle_browse_mute),
+             (self._browse_menu_text, self._show_browse_manager),
+             ("打开今日日记", self._open_today_journal),
              ("兑换奖励", self._redeem), ("日常奖励加分", self._bonus), ("PC 外超刷补扣", self._deduct)),
             ((self._wrap_up_menu_text, self._toggle_wrap_up),
              ("查看统计", self._show_stats), ("账本变动记录", self._show_redemptions), ("退出", self.stop)),
             summary=self._panel_summary, unit=self.settings.reward_unit, enqueue=self.actions.put,
+            browse_status=self._browse_status, manage_browse=self._show_browse_manager,
+            end_browse_plan=self._end_browse_plan, restore_browse=lambda: self._set_browse_muted(time(), False),
             todo=self._record_todo if journal.enabled else None, activate=self.windows.activate,
             focus_settings=journal if journal.enabled else None, analyze_focus=self._analyze_focus,
-            sync_focus=self._sync_gap_anchor,
+            extract_focus_steps=self._extract_focus_steps, sync_focus=self._sync_gap_anchor,
         )
 
     def _show_stats(self) -> None:
@@ -1006,6 +1014,29 @@ class App:
 
     def _show_redemptions(self) -> None:
         self.ui.info("账本变动记录", self.ledger.redemptions_text(self.settings.reward_unit))
+
+    @staticmethod
+    def _open_file(path: Path) -> None:
+        os.startfile(path)
+
+    def _open_today_journal(self) -> None:
+        journal = self.settings.journal
+        title = "打开今日日记"
+        if not journal.enabled:
+            self.ui.notify(title, "启用 Obsidian 日记后即可打开今日日记。")
+            return
+        path = daily_note_path(journal, datetime.fromtimestamp(time()))
+        if path is None:
+            self.ui.notify(title, "未找到今日日记的保存位置，请检查日记配置。")
+            return
+        try:
+            if not path.is_file():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8"):
+                    pass
+            self._open_file(path)
+        except OSError as exc:
+            self.ui.notify(title, f"无法打开今日日记 {path.name}。{exc}")
 
     def _add_todo(self) -> None:
         if not self.settings.journal.enabled:
@@ -1042,7 +1073,9 @@ class App:
                 current_window = {"app": current.app, "title": current.page_title or current.title, "url": current.url}
             if not current.browser:
                 title = current.title.strip()
-                if title and title.casefold() not in NOISE_TITLES and title not in {"快捷面板", "理一下这件事", TITLE}:
+                if title and title.casefold() not in NOISE_TITLES and title not in {
+                    "快捷面板", "理一下这件事", "从文本整理步骤", "整理出来的步骤", TITLE
+                }:
                     current_window = {"app": current.app, "title": title}
         others = [item.title for item in state.open_todos if item != focus]
         journal = self.settings.journal
@@ -1059,38 +1092,98 @@ class App:
             dispatch=None if refinement is None else lambda callback: callback(),
         )
 
-    def _intentional_menu_text(self, _item=None) -> str:
-        until = self.checkpoint.intentional_until
-        return f"结束有意继续（至 {datetime.fromtimestamp(until):%H:%M}）" if until > time() else "有意放松 / 刷网页..."
-
-    def _toggle_intentional(self) -> None:
-        now = time()
-        until = self.checkpoint.intentional_until
-        if until:
-            self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
-            self.browse_renewals = 0
-            self.distraction_resume_at = min(until, now)
-            if until > now:
-                self.browse_cooldown_until = now + self.settings.browse_guard.cooldown_minutes * 60
-                self._tracking_status(now=now)
-                self.next_poll = 0
-                return
-        if self.browse_prompt is not None:
-            self.ui.focus_browse_guard()
+    def _extract_focus_steps(self, state: FocusState, source_text: str, complete: Callable[[tuple[str, ...] | str], None],
+                             refinement: FocusRefinement | None = None) -> None:
+        focus = state.current
+        if focus is None:
             return
-        recent = self.latest if self.latest and now - self.latest.now <= self.settings.poll_seconds * 2 else None
-        self._start_browse(recent, automatic=False)
+        details = refinement or FocusRefinement("", (), ())
+        self._background(
+            lambda: self.llm.extract_focus_steps(focus.title, [(step.text, step.done) for step in focus.steps],
+                                                 source_text, user_note=details.feedback, kept_steps=details.kept_steps,
+                                                 discarded_steps=details.discarded_steps),
+            complete,
+            lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没整理出来，请稍后再试。"),
+            dispatch=None if refinement is None else lambda callback: callback(),
+        )
 
-    def _browse_mute_menu_text(self, _item=None) -> str:
-        return "恢复刷网页守护" if self.checkpoint.browse_muted_until > time() else "刷网页守护：今晚免打扰"
-
-    def _toggle_browse_mute(self) -> None:
+    def _browse_menu_text(self, _item=None) -> str:
         now = time()
-        muted = self.checkpoint.browse_muted_until > now
-        self._save_browse_state(replace(self.checkpoint, browse_muted_until=0.0 if muted else self._next_day_boundary(now)))
-        if not muted and self.browse_prompt is not None and self.browse_prompt.automatic:
+        until = self.checkpoint.intentional_until
+        if until > now:
+            return f"计划内刷网页（至 {datetime.fromtimestamp(until):%H:%M}）"
+        return "刷网页提醒（已免打扰）" if self.checkpoint.browse_muted_until > now else BROWSE_TITLE
+
+    def _browse_status(self) -> BrowseStatus:
+        now = time()
+        checkpoint = self.checkpoint
+        until = checkpoint.intentional_until
+        muted = checkpoint.browse_muted_until
+        plan = f"计划内刷网页至 {datetime.fromtimestamp(until):%H:%M}（剩 {ceil((until - now) / 60)} 分）" if until > now else ""
+        return BrowseStatus(plan, checkpoint.intentional_note if plan else "",
+                            f"{datetime.fromtimestamp(muted):%H:%M}" if muted > now else "")
+
+    def _show_browse_manager(self) -> None:
+        self.ui.show_browse_manager(
+            self.settings.browse_guard, self._resume_label(), self._browse_status, self._save_manual_browse_plan,
+            self._end_browse_plan, lambda muted: self._set_browse_muted(time(), muted), enqueue=self.actions.put,
+        )
+
+    def _set_browse_plan(self, now: float, minutes: int, note: str, *, extend: bool = False) -> float:
+        start = max(now, self.checkpoint.intentional_until) if extend else now
+        until = min(start + minutes * 60, self._next_day_boundary(now))
+        self._save_browse_state(replace(self.checkpoint, intentional_until=until, intentional_note=note))
+        self.intentional_work_since = None
+        self._dismiss_distraction_quiz()
+        self._clear_followup()
+        return until
+
+    @staticmethod
+    def _browse_plan_label(now: float, until: float, minutes: int) -> str:
+        if until == now + minutes * 60:
+            return f"计划内刷网页 {minutes} 分钟"
+        return f"计划内刷网页至 {datetime.fromtimestamp(until):%H:%M}"
+
+    def _save_manual_browse_plan(self, minutes: int, note: str, extend: bool) -> str:
+        now = time()
+        previous = self.checkpoint.intentional_until
+        until = self._set_browse_plan(now, minutes, note, extend=extend)
+        self.browse_renewals = 0
+        if self.browse_prompt is not None:
+            self._close_browse()
+        append_browse_note(self.settings.journal, action=self._browse_plan_label(now, until, minutes), trace=[],
+                           context_note="", question="", answer=note, when=datetime.fromtimestamp(now))
+        self.next_poll = 0
+        self._tracking_status(now=now)
+        end = f"至 {datetime.fromtimestamp(until):%H:%M}"
+        if extend:
+            return f"已延长计划内刷网页（{end}）" if until > previous else f"已到今日上限（{end}），已保存收尾目标"
+        action = "更新" if previous > now else "开始"
+        return f"已{action}计划内刷网页（{end}）"
+
+    def _clear_browse_plan(self, now: float) -> None:
+        self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
+        self.browse_renewals = 0
+        self.intentional_work_since = None
+        self.distraction_resume_at = now
+
+    def _end_browse_plan(self) -> str:
+        now = time()
+        self._clear_browse_plan(now)
+        self.browse_cooldown_until = now + self.settings.browse_guard.cooldown_minutes * 60
+        self.next_poll = 0
+        self._tracking_status(now=now)
+        if self.checkpoint.browse_muted_until > now:
+            return "已结束计划内刷网页，今晚仍免打扰"
+        return "已结束计划内刷网页，恢复提醒" if self.settings.browse_guard.enabled else "已结束计划内刷网页"
+
+    def _set_browse_muted(self, now: float, muted: bool) -> str:
+        until = self._next_day_boundary(now) if muted else 0.0
+        self._save_browse_state(replace(self.checkpoint, browse_muted_until=until))
+        if self.browse_prompt is not None:
             self._close_browse()
         self.next_poll = 0
+        return f"已开启今晚免打扰（至 {datetime.fromtimestamp(until):%H:%M}）" if muted else "已恢复刷网页提醒"
 
     def _settle_menu_text(self, _item=None) -> str:
         if self._is_paused():
@@ -1104,7 +1197,7 @@ class App:
         if self.browse_prompt is not None:
             self._close_browse()
         if self.followup_open:
-            self._clear_followup(close_anchor=True)
+            self._clear_followup()
         if self.long_away_open:
             self._close_long_away_split()
         self._manual_settlement(wrap_up=False)
@@ -1118,7 +1211,7 @@ class App:
 
     def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
         self.ui.close_gap_anchor()
-        self._clear_followup(close_anchor=True)
+        self._clear_followup()
         self._close_long_away_split()
         self.pending_wrap_up = False
         now = time()
@@ -1126,6 +1219,7 @@ class App:
         new_anchor = max(self.checkpoint.anchor, now)
         self.ledger.set_pause(self.checkpoint, resume_at, new_anchor)
         self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=resume_at)
+        self.intentional_work_since = None
         self.latest = None
         self.capture_paused.set()
         self.frames.clear()
@@ -1140,7 +1234,7 @@ class App:
         return summary
 
     def _resume_tracking(self, *, automatic: bool = False) -> None:
-        self._clear_followup(close_anchor=True)
+        self._clear_followup()
         self._close_long_away_split()
         now = time()
         new_anchor = (
@@ -1185,7 +1279,7 @@ class App:
             self.ui.notify("今日收工", "当前结算完成后将自动进入今日收工。")
             return
         if self.followup_open:
-            self._clear_followup(close_anchor=True)
+            self._clear_followup()
         if self.long_away_open:
             self._close_long_away_split()
         self.pending_wrap_up = True
@@ -1238,7 +1332,7 @@ class App:
 
     def _start_block(self, block: Block, trigger: str, *, next_anchor: float | None = None,
                      away_minutes: float | None = None) -> None:
-        self._clear_followup(close_anchor=True)
+        self._clear_followup()
         self._close_long_away_split()
         frames = self._frames_for(block.start, block.end, 3)
         target_anchor = block.end if next_anchor is None else next_anchor
@@ -1266,7 +1360,7 @@ class App:
         skip_reason = self.capture.last_skip if self.capture else ""
         if recall and recall_trigger == "distraction":
             source = f"{frame_count} 张截图 + 工作轨迹" if frame_count else "仅工作轨迹"
-            return f"依据：{source} · 点选或写下 2 分钟内能动手的最小一步，提交后自动切回工作窗口"
+            return f"依据：{source} · 点选或写下立刻能动手的最小一步，提交后自动切回工作窗口"
         if recall:
             source = f"{frame_count} 张截图 + 工作轨迹" if frame_count else "仅工作轨迹"
             return f"依据：{source} · 一两句话接回打断前的思路和下一步即可"
@@ -1386,13 +1480,6 @@ class App:
                 fallback_browser=quiz.recall.work_browser,
             )
             self.ui.close_quiz_window()
-            on_close = (None if self.monitoring else self.stop)
-            self.ui.show_anchor_bar(
-                self._recall_anchor(step_text, is_user_step=True),
-                self.settings.triggers.warmup_seconds,
-                status="后台评阅中…",
-                on_close=on_close,
-            )
             self._start_distraction_followup(quiz, step_text, is_user_step=True)
             quiz.silent_grading = True
         self._grade(quiz)
@@ -1438,13 +1525,6 @@ class App:
             score = f"得分 {grade.score:g}。{grade.comment}" if grade else "已跳过。"
             result_title = "拉回验收"
             result_message = f"{score}\n本区块扣减 {deduction / 60:.2f} 分钟。"
-            if quiz.silent_grading and grade is not None:
-                anchor_note = (
-                    f"已评阅 · {grade.score:g} 分（无扣减）"
-                    if deduction <= 0 else
-                    f"已评阅 · {grade.score:g} 分（扣减 {deduction / 60:.1f} 分钟）"
-                )
-                self.ui.update_anchor_status(anchor_note, highlight=(deduction > 0))
         if quiz.record_id is not None:
             status, ratio = scoring.result(grade.score) if grade else ("skipped", scoring.skip_ratio)
             minutes, cents = self.ledger.settle(quiz.record_id, status, ratio, grade)
@@ -1482,8 +1562,7 @@ class App:
                 self._tracking_status("区块 0.0 分钟")
         if result_title:
             self.ui.notify(result_title, result_message.replace("\n", " "))
-        keep_running = not self.monitoring and quiz.silent_grading and self.ui.anchor_bar_visible()
-        self._finish_quiz(keep_window=show_card, keep_running=keep_running)
+        self._finish_quiz(keep_window=show_card)
         if show_card and result_title:
             if quiz.recall is None and focus is not None:
                 self.ui.show_result(result_title, result_message, focus=quiz.focus, grade=grade,
@@ -1497,9 +1576,8 @@ class App:
         if quiz.recall:
             log.warning("拉回提问请求失败，已跳过本次拉回且不扣分 | %s", message)
             if quiz.silent_grading:
-                self.ui.update_anchor_status("后台评阅未完成，本次不扣减")
-            keep_running = not self.monitoring and quiz.silent_grading and self.ui.anchor_bar_visible()
-            self._finish_quiz(error=True, keep_running=keep_running)
+                self.ui.notify("拉回验收", "后台评阅未完成，本次不扣减。")
+            self._finish_quiz(error=True)
             return
         ratio = self.settings.scoring.fallback_ratio
         credited, cents = self.ledger.settle(
@@ -1518,7 +1596,7 @@ class App:
         self.ui.notify("验收异常，已自动保底入账", notice)
         self._finish_quiz(error=True)
 
-    def _finish_quiz(self, *, error: bool = False, keep_window: bool = False, keep_running: bool = False) -> None:
+    def _finish_quiz(self, *, error: bool = False, keep_window: bool = False) -> None:
         self.quiz = None
         self.next_capture = 0.0
         if self._is_paused():
@@ -1528,7 +1606,7 @@ class App:
             self.next_poll = 0.0
         if not keep_window:
             self.ui.close_quiz_window()
-        if not self.monitoring and not keep_running:
+        if not self.monitoring:
             self.exit_code = int(error)
             self.stop()
 
@@ -1673,8 +1751,8 @@ def main() -> int:
     command.add_argument("--retry", metavar="编号", type=int)
     command.add_argument("--fallback", metavar="编号", type=int)
     command.add_argument("--test-quiz", action="store_true")
-    command.add_argument("--test-distraction", action="store_true", help="联调娱乐停留破冰提问与悬浮启动条")
-    command.add_argument("--test-browse", action="store_true", help="联调刷网页意图弹窗")
+    command.add_argument("--test-distraction", action="store_true", help="联调娱乐停留破冰提问")
+    command.add_argument("--test-browse", action="store_true", help="联调刷网页提醒弹窗")
     args = parser.parse_args()
     demo = args.test_quiz or args.test_distraction or args.test_browse
     if args.offline and not demo:
