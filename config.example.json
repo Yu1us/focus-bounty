@@ -8,6 +8,9 @@
     "afk_timeout_seconds": 180
   },
   "poll_seconds": 10,
+  "panel": {
+    "hotkey": "Ctrl+Alt+W"
+  },
   "work": {
     "processes": ["Code.exe", "Cursor.exe", "pycharm64.exe", "ida64.exe", "WindowsTerminal.exe", "Obsidian.exe", "zotero.exe", "SumatraPDF.exe"],
     "domains": ["learn.microsoft.com", "docs.python.org", "developer.mozilla.org", "arxiv.org", "acm.org", "usenix.org", "github.com"],

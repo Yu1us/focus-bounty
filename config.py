@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 import math
@@ -10,6 +10,34 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config.json"
+DEFAULT_PANEL_HOTKEY = "Ctrl+Alt+W"
+HOTKEY_MODIFIERS = {"alt": 0x0001, "ctrl": 0x0002, "control": 0x0002, "shift": 0x0004, "win": 0x0008}
+HOTKEY_KEYS = {
+    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "insert": 0x2D, "delete": 0x2E,
+}
+
+
+def parse_hotkey(text: str) -> tuple[int, int] | None:
+    if not text.strip():
+        return None
+    *modifiers, key = (part.strip().lower() for part in text.split("+"))
+    if not modifiers:
+        raise ValueError("panel.hotkey 至少需要一个修饰键，例如 Ctrl+Alt+W")
+    mask = 0
+    for name in modifiers:
+        flag = HOTKEY_MODIFIERS.get(name, 0)
+        if not flag or mask & flag:
+            raise ValueError(f"panel.hotkey 的修饰键无效或重复：{name or '（空）'}")
+        mask |= flag
+    if re.fullmatch(r"[a-z0-9]", key):
+        return mask, ord(key.upper())
+    if re.fullmatch(r"f(?:[1-9]|1[0-2])", key):
+        return mask, 0x6F + int(key[1:])
+    if key in HOTKEY_KEYS:
+        return mask, HOTKEY_KEYS[key]
+    raise ValueError(f"panel.hotkey 的主键无效：{key or '（空）'}")
 
 
 @dataclass(frozen=True)
@@ -120,6 +148,15 @@ class JournalSettings:
 
 
 @dataclass(frozen=True)
+class PanelSettings:
+    hotkey: str = DEFAULT_PANEL_HOTKEY
+    binding: tuple[int, int] | None = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "binding", parse_hotkey(self.hotkey))
+
+
+@dataclass(frozen=True)
 class Settings:
     database: Path
     aw: WatchSettings
@@ -135,6 +172,7 @@ class Settings:
     bonus_presets: tuple[BonusPreset, ...] = ()
     journal: JournalSettings = JournalSettings()
     browse_guard: BrowseGuardSettings = BrowseGuardSettings()
+    panel: PanelSettings = PanelSettings()
 
 
 def object_value(value: object, key: str) -> dict[str, object]:
@@ -309,6 +347,10 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         j_heading = string(raw_journal, "section_heading") if "section_heading" in raw_journal else "## 工作复盘"
         todo_heading = string(raw_journal, "todo_heading") if "todo_heading" in raw_journal else journal.todo_heading
         journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading, todo_heading)
+    panel = object_value(data.get("panel", {}), "panel")
+    hotkey = panel.get("hotkey", DEFAULT_PANEL_HOTKEY)
+    if not isinstance(hotkey, str):
+        raise ValueError("panel.hotkey 必须是字符串")
     return Settings(
         (path.parent / string(data, "database")).resolve(),
         WatchSettings(endpoint(aw, loopback=True), string(aw, "hostname", empty=True),
@@ -344,4 +386,5 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
                             number(browse, "cooldown_minutes", 0, 1440),
                             number(browse, "post_leisure_window_minutes", 0, 720),
                             number(browse, "min_leisure_minutes", 0, 240), tuple(durations)),
+        PanelSettings(hotkey.strip()),
     )

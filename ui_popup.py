@@ -1,23 +1,44 @@
 from collections.abc import Callable
-from ctypes import WinDLL, c_long
+from contextlib import contextmanager
+from ctypes import WinDLL, byref, c_long
 from ctypes import wintypes as w
+from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 from threading import Thread
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import ttk
 from typing import Literal
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 import pystray
 
-from llm_client import Question
+from config import JournalSettings
+from journal import (FocusState, TodoItem, append_todo, apply_focus_analysis, complete_focus, defer_focus, drop_focus,
+                     read_focus_state, set_focus, toggle_focus_step)
+from ledger import amount_text
+from llm_client import FocusAnalysis, Grade, Question
 from screen_capture import native
 
 
 log = logging.getLogger(__name__)
 BrowseAction = Literal["continue", "finish", "mute", "dismiss"]
+PanelAction = tuple[str | Callable[[], str], Callable[[], None]]
+FocusDecision = Literal["adopt", "defer", "drop"]
 TITLE = "工作记账助手"
+PANEL_BG, PANEL_GREEN, PANEL_MUTED, PANEL_CARD = "#f4f8f6", "#174b41", "#4b655b", "#ffffff"
+PANEL_INK = "#132621"
+PANEL_GREEN_HOVER = "#205f52"
+PANEL_TINT = "#e9f2ee"
+PANEL_TINT_HOVER = "#d8e9e1"
+PANEL_BORDER = "#d4e3dc"
+PANEL_BORDER_STRONG = "#95b9ac"
+PANEL_SUBTITLE = "#d0e7dd"
+PANEL_ERROR = "#a13525"
+PANEL_FONT = ("Microsoft YaHei UI", 10)
+FOCUS_COLORS = {"现在做": PANEL_GREEN, "建议延后": "#78602d", "可砍掉": PANEL_ERROR}
+FOCUS_WRITE_ERROR = "焦点已变化，或笔记写入失败。"
+SPI_GETWORKAREA = 0x0030
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
@@ -52,12 +73,133 @@ def _show_noactivate_topmost(window: tk.Toplevel) -> None:
         window.deiconify()
 
 
+def _app_icon_image() -> Image.Image:
+    canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+    painter = ImageDraw.Draw(canvas)
+    painter.rounded_rectangle((8, 8, 119, 119), radius=26, fill=PANEL_GREEN)
+    painter.line([(34, 66), (54, 86), (94, 42)], fill=PANEL_CARD, width=12, joint="curve")
+    return canvas.resize((64, 64), Image.Resampling.LANCZOS)
+
+
+def _bind_hover(widget: tk.Widget, *, bg: str, hover_bg: str, fg: str | None = None,
+                hover_fg: str | None = None, border: str | None = None, hover_border: str | None = None,
+                shell: tk.Frame | None = None, active: Callable[[], bool] | None = None) -> None:
+    def apply(entering: bool) -> None:
+        if str(widget.cget("state")) == "disabled":
+            return
+        if active is not None and active():
+            return
+        opts: dict[str, str] = {"bg": hover_bg if entering else bg}
+        if fg is not None and hover_fg is not None:
+            opts["fg"] = hover_fg if entering else fg
+        if border is not None and hover_border is not None:
+            current_border = hover_border if entering else border
+            opts["highlightbackground"] = current_border
+            if shell is not None:
+                shell.configure(bg=current_border)
+        widget.configure(**opts)
+
+    widget.bind("<Enter>", lambda _e: apply(True), add="+")
+    widget.bind("<Leave>", lambda _e: apply(False), add="+")
+
+
+def _framed_button(parent: tk.Widget, text: str, command: Callable[[], None], *, bg: str = PANEL_CARD,
+                   fg: str = PANEL_GREEN, hover_bg: str = PANEL_TINT, hover_fg: str | None = None,
+                   active_bg: str = PANEL_TINT_HOVER, border: str = PANEL_BORDER,
+                   hover_border: str = PANEL_BORDER_STRONG, font=PANEL_FONT, padx: int = 12, pady: int = 6,
+                   anchor: str = "center", justify: str = "center", wraplength: int = 0,
+                   active: Callable[[], bool] | None = None) -> tuple[tk.Frame, tk.Button]:
+    shell = tk.Frame(parent, bg=border, padx=1, pady=1)
+    effective_hover_fg = fg if hover_fg is None else hover_fg
+    btn = tk.Button(
+        shell,
+        text=text,
+        command=command,
+        bg=bg,
+        fg=fg,
+        activebackground=active_bg,
+        activeforeground=effective_hover_fg,
+        disabledforeground=PANEL_MUTED,
+        font=font,
+        anchor=anchor,
+        justify=justify,
+        wraplength=wraplength,
+        relief="flat",
+        borderwidth=0,
+        highlightthickness=0,
+        highlightbackground=border,
+        padx=padx,
+        pady=pady,
+        takefocus=True,
+        cursor="hand2",
+    )
+    btn.pack(fill="both", expand=True)
+    _bind_hover(btn, bg=bg, hover_bg=hover_bg, fg=fg, hover_fg=effective_hover_fg,
+                border=border, hover_border=hover_border, shell=shell, active=active)
+    return shell, btn
+
+
+def _dialog_button(parent: tk.Frame, text: str, command: Callable[[], None], *, primary: bool = False,
+                   subtle: bool = False, bold: bool = False, padx: int = 12, pady: int = 6) -> tk.Button:
+    if primary:
+        bg, fg, hover_bg, active_bg = PANEL_GREEN, PANEL_CARD, PANEL_GREEN_HOVER, "#133d35"
+        hover_fg, border, hover_border = PANEL_CARD, PANEL_GREEN, PANEL_GREEN_HOVER
+    elif subtle:
+        bg, fg, hover_bg, active_bg = PANEL_BG, PANEL_MUTED, PANEL_TINT, PANEL_TINT_HOVER
+        hover_fg, border, hover_border = PANEL_GREEN, PANEL_BG, PANEL_BORDER
+    else:
+        bg, fg, hover_bg, active_bg = PANEL_CARD, PANEL_GREEN, PANEL_TINT, PANEL_TINT_HOVER
+        hover_fg, border, hover_border = PANEL_GREEN, PANEL_BORDER, PANEL_BORDER_STRONG
+    font = (PANEL_FONT[0], PANEL_FONT[1], "bold") if bold else PANEL_FONT
+    widget = tk.Button(parent, text=text, command=command, bg=bg, fg=fg, font=font,
+                       activebackground=active_bg, activeforeground=hover_fg,
+                       disabledforeground=PANEL_MUTED, relief="flat", padx=padx, pady=pady, takefocus=True,
+                       highlightthickness=1, highlightbackground=border, highlightcolor=PANEL_GREEN, cursor="hand2")
+    _bind_hover(widget, bg=bg, hover_bg=hover_bg, fg=fg, hover_fg=hover_fg, border=border, hover_border=hover_border)
+    return widget
+
+
+def _text_box(parent: tk.Widget, *, height: int = 4, width: int = 40, font=PANEL_FONT,
+              undo: bool = True) -> tuple[tk.Frame, tk.Text]:
+    shell = tk.Frame(parent, bg=PANEL_BORDER, padx=1, pady=1)
+    editor = tk.Text(shell, height=height, width=width, wrap="word", font=font, bg=PANEL_CARD, fg=PANEL_INK,
+                     insertbackground=PANEL_GREEN, selectbackground="#cce3d9", selectforeground=PANEL_INK,
+                     padx=10, pady=8, relief="flat", borderwidth=0, highlightthickness=0, undo=undo)
+    editor.pack(fill="both", expand=True)
+    editor.bind("<FocusIn>", lambda _e: shell.configure(bg=PANEL_GREEN), add="+")
+    editor.bind("<FocusOut>", lambda _e: shell.configure(bg=PANEL_BORDER), add="+")
+    return shell, editor
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else f"{text[:limit - 1]}…"
+
+
+def _is_today(state: FocusState) -> bool:
+    return state.when.date() == datetime.now().date()
+
+
 class Desktop:
     def __init__(self):
         self.root = tk.Tk()
         self.root.withdraw()
+        self._icon_image = _app_icon_image()
+        self._window_icon: ImageTk.PhotoImage | None = None
+        try:
+            self._window_icon = ImageTk.PhotoImage(self._icon_image, master=self.root)
+            self.root.iconphoto(True, self._window_icon)
+        except tk.TclError:
+            self._window_icon = None
+        style = ttk.Style(self.root)
+        style.configure("WorkLedger.Horizontal.TProgressbar", troughcolor="#dde9e4", background=PANEL_GREEN,
+                        bordercolor="#dde9e4", lightcolor=PANEL_GREEN, darkcolor=PANEL_GREEN)
+        self.activate_window: Callable[[int], bool] | None = None
         self.icon: pystray.Icon | None = None
         self.modal = False
+        self._panel_window: tk.Toplevel | None = None
+        self._panel_focus_timer: str | None = None
+        self._panel_refresh_timer: str | None = None
         self._quiz_window: tk.Toplevel | None = None
         self._browse_window: tk.Toplevel | None = None
         self._quiz_mode: str = ""
@@ -68,9 +210,13 @@ class Desktop:
         self._anchor_status_var: tk.StringVar | None = None
         self._anchor_status_label: tk.Label | None = None
 
-    def start_tray(self, commands, enqueue) -> None:
+    def start_tray(self, commands, enqueue, *, request_panel: Callable[[], None], ready: Callable[[], None]) -> None:
         def wrap(fn):
             return lambda icon, menu: enqueue(fn)
+
+        def setup(icon):
+            icon.visible = True
+            enqueue(ready)
 
         def build_item(entry):
             if entry is None:
@@ -84,13 +230,10 @@ class Desktop:
                 return pystray.MenuItem(label, pystray.Menu(*(build_item(child) for child in action)), visible=visible)
             return pystray.MenuItem(label, wrap(action), visible=visible)
 
-        image = Image.new("RGBA", (64, 64))
-        painter = ImageDraw.Draw(image)
-        painter.rounded_rectangle((4, 4, 59, 59), radius=12, fill="#174b41")
-        painter.line([(17, 33), (27, 43), (47, 21)], fill="#ffffff", width=6, joint="curve")
-        menu = pystray.Menu(*(build_item(entry) for entry in commands))
-        self.icon = pystray.Icon("work-ledger", image, TITLE, menu)
-        Thread(target=self.icon.run, name="tray", daemon=True).start()
+        menu = pystray.Menu(pystray.MenuItem("打开快捷面板", request_panel, default=True),
+                            pystray.Menu.SEPARATOR, *(build_item(entry) for entry in commands))
+        self.icon = pystray.Icon("work-ledger", self._icon_image, TITLE, menu)
+        Thread(target=self.icon.run, args=(setup,), name="tray", daemon=True).start()
 
     def status(self, text: str) -> None:
         if self.icon:
@@ -105,67 +248,161 @@ class Desktop:
         if self.icon and self.icon.visible:
             self.icon.notify(message, title)
 
-    def info(self, title: str, message: str) -> None:
+    @contextmanager
+    def _modal_dialog(self, title: str, *, body_bg: str = PANEL_CARD, keep_panel: bool = False):
+        if not keep_panel:
+            self.close_panel()
+        window = tk.Toplevel(self.root)
+        window.withdraw()
         self.modal = True
         try:
-            messagebox.showinfo(title, message, parent=self.root)
+            window.title(title)
+            window.resizable(False, False)
+            window.attributes("-topmost", True)
+            wrap = min(round(440 * window.winfo_fpixels("1i") / 96), window.winfo_screenwidth() - 112)
+            panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
+            panel.pack(fill="both", expand=True)
+            header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=9)
+            header.pack(fill="x")
+            tk.Label(header, text=title, bg=PANEL_GREEN, fg=PANEL_CARD, font=(PANEL_FONT[0], 11, "bold"),
+                     wraplength=wrap, justify="left", anchor="w").pack(fill="x")
+
+            viewport = tk.Frame(panel, bg=body_bg)
+            footer = tk.Frame(panel, bg=PANEL_BG)
+            footer.pack(side="bottom", fill="x", pady=(10, 0))
+            viewport.pack(fill="both", expand=True, pady=(10, 0))
+            canvas = tk.Canvas(viewport, bg=body_bg, width=1, height=1, highlightthickness=0, takefocus=False)
+            canvas.pack(side="left", fill="both", expand=True)
+            body = tk.Frame(canvas, bg=body_bg)
+            body_id = canvas.create_window(0, 0, window=body, anchor="nw")
+            canvas.bind("<Configure>", lambda event: canvas.itemconfigure(body_id, width=event.width))
+            yield window, header, body, footer, wrap
         finally:
             self.modal = False
+            if window.winfo_exists():
+                window.destroy()
+
+    def _wait_dialog(self, window: tk.Toplevel, body: tk.Frame, focus: tk.Widget, submit: Callable[[], None], *,
+                     min_body_width: int = 1, max_body_height: int | None = None) -> None:
+        window.bind("<Return>", lambda _event: submit())
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        window.update_idletasks()
+
+        user = WinDLL("user32")
+        work = w.RECT(0, 0, window.winfo_screenwidth(), window.winfo_screenheight())
+        native(user, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, w.LPRECT, w.UINT)(SPI_GETWORKAREA, 0, byref(work), 0)
+        get_bounds = native(user, "GetWindowRect", w.BOOL, w.HWND, w.LPRECT)
+        hwnd = int(window.frame(), 0)
+        bounds = w.RECT()
+        get_bounds(hwnd, byref(bounds))
+
+        canvas = body.master
+        width, height = max(body.winfo_reqwidth(), min_body_width), body.winfo_reqheight()
+        available_height = work.bottom - work.top - (bounds.bottom - bounds.top) + canvas.winfo_reqheight()
+        preferred_height = height if max_body_height is None else round(max_body_height * window.winfo_fpixels("1i") / 96)
+        visible_height = max(1, min(height, available_height, preferred_height))
+        canvas.configure(width=width, height=visible_height, scrollregion=(0, 0, width, height))
+        if visible_height < height:
+            scrollbar = ttk.Scrollbar(canvas.master, orient="vertical", command=canvas.yview, takefocus=False)
+            scrollbar.pack(side="right", fill="y")
+            canvas.configure(yscrollcommand=scrollbar.set)
+            window.bind("<MouseWheel>", lambda event: canvas.yview_scroll(int(-event.delta / 120), "units"))
+
+            def reveal_focus(event):
+                widget = event.widget
+                if str(widget).startswith(f"{body}."):
+                    top = widget.winfo_rooty() - canvas.winfo_rooty()
+                    bottom = top + widget.winfo_height()
+                    shift = min(0, top) or max(0, bottom - canvas.winfo_height())
+                    if shift:
+                        canvas.yview_moveto((canvas.canvasy(0) + shift) / height)
+
+            window.bind("<FocusIn>", reveal_focus)
+
+        window.update_idletasks()
+        get_bounds(hwnd, byref(bounds))
+        x = (work.left + work.right - (bounds.right - bounds.left)) // 2
+        y = (work.top + work.bottom - (bounds.bottom - bounds.top)) // 2
+        window.geometry(f"+{x}+{y}")
+        window.update_idletasks()
+        window.deiconify()
+        window.update_idletasks()
+        window.lift()
+        if self.activate_window is not None:
+            self.activate_window(window.winfo_id())
+        window.grab_set()
+        focus.focus_force()
+        window.wait_window()
+
+    def info(self, title: str, message: str) -> None:
+        with self._modal_dialog(title) as (window, _, body, footer, wrap):
+            tk.Label(body, text=message, bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT, wraplength=wrap,
+                     anchor="w", justify="left", padx=12, pady=10).pack(fill="x")
+            close = _dialog_button(footer, "关闭", window.destroy, primary=True)
+            close.pack(side="right")
+            self._wait_dialog(window, body, close, window.destroy, max_body_height=260)
 
     def ask(self, title: str, prompt: str) -> str | None:
-        self.modal = True
-        try:
-            return simpledialog.askstring(title, prompt, parent=self.root)
-        finally:
-            self.modal = False
+        result = None
+        with self._modal_dialog(title) as (window, _, body, footer, wrap):
+            body.configure(padx=12, pady=10)
+            tk.Label(body, text=prompt, bg=PANEL_CARD, fg=PANEL_MUTED, font=PANEL_FONT,
+                     wraplength=wrap, anchor="w", justify="left").pack(fill="x", pady=(0, 6))
+            entry = ttk.Entry(body, width=32, font=(PANEL_FONT[0], 12))
+            entry.pack(fill="x", ipady=5)
+
+            def submit() -> None:
+                nonlocal result
+                result = entry.get()
+                window.destroy()
+
+            _dialog_button(footer, "确定", submit, primary=True).pack(side="right")
+            _dialog_button(footer, "取消", window.destroy).pack(side="right", padx=(0, 8))
+            self._wait_dialog(window, body, entry, submit)
+        return result
 
     def redeem_dialog(self, title: str, balance_cents: int, unit: str,
                       presets: list[tuple[str, Decimal]], *, allow_overdraft: bool = False,
                       is_bonus: bool = False, default_note: str = "",
                       minutes_rate: Decimal | None = None) -> tuple[str, str] | None:
-        self.modal = True
-        result: list[tuple[str, str] | None] = [None]
-        window = tk.Toplevel(self.root)
-        try:
-            window.title(title)
-            window.minsize(430, 220)
-            window.resizable(False, False)
-            window.attributes("-topmost", True)
-            panel = ttk.Frame(window, padding=16)
-            panel.pack(fill="both", expand=True)
-
+        result = None
+        with self._modal_dialog(title, body_bg=PANEL_BG) as (window, header, body, footer, wrap):
             balance = Decimal(balance_cents) / 100
-            balance_color = "#a13525" if balance_cents < 0 else "#174b41"
+            balance_color = "#ffb8ac" if balance_cents < 0 else "#d9efe5"
             suffix = "（待专注补回）" if balance_cents < 0 else ""
-            ttk.Label(panel, text=f"当前余额：{balance:.2f} {unit}{suffix}",
-                      foreground=balance_color, font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 6))
-            if is_bonus:
-                ttk.Label(panel, text="记录锻炼、白天守门等正向奖励加分，直接计入可用余额。",
-                          foreground="#4b5563", wraplength=400, justify="left").pack(anchor="w", pady=(0, 10))
-            elif allow_overdraft:
-                ttk.Label(panel, text="PC 外刷视频/娱乐超出每日免费额度可在此补扣（建议单日封顶 40 积分），允许余额暂时为负。",
-                          foreground="#4b5563", wraplength=400, justify="left").pack(anchor="w", pady=(0, 10))
+            tk.Label(header, text=f"当前余额：{balance:.2f} {unit}{suffix}", bg=PANEL_GREEN,
+                     fg=balance_color, font=PANEL_FONT, anchor="w").pack(fill="x")
+            description = (
+                "记录锻炼、白天守门等正向奖励加分，直接计入可用余额。" if is_bonus
+                else "PC 外刷视频/娱乐超出每日免费额度可在此补扣（建议单日封顶 40 积分），允许余额暂时为负。" if allow_overdraft
+                else "兑换金额需在可用余额内。"
+            )
+            tk.Label(body, text=description, bg=PANEL_BG, fg=PANEL_MUTED, font=PANEL_FONT,
+                     wraplength=wrap, justify="left").pack(anchor="w", pady=(0, 10))
 
             amount_var = tk.StringVar()
             note_var = tk.StringVar(value=default_note)
-            feedback = ttk.Label(panel, text="", foreground="#a13525", wraplength=400, justify="left")
+            feedback = tk.Label(footer, bg=PANEL_BG, fg="#a13525", font=PANEL_FONT, anchor="w", height=1)
+            feedback.pack(fill="x", pady=(0, 6))
 
             def validate_and_close(raw_amount: str, raw_note: str) -> None:
-                text = raw_amount.strip()
+                nonlocal result
+                invalid_amount = f"请输入正数 {unit}（最多两位小数）。"
                 try:
-                    value = Decimal(text)
+                    value = Decimal(raw_amount.strip())
                     rounded = value.quantize(Decimal("0.01"))
                 except InvalidOperation:
-                    feedback.configure(text=f"请输入正数 {unit}（最多两位小数）。")
+                    feedback.configure(text=invalid_amount)
                     return
                 if not value.is_finite() or value <= 0 or rounded != value:
-                    feedback.configure(text=f"请输入正数 {unit}（最多两位小数）。")
+                    feedback.configure(text=invalid_amount)
                     return
                 cents = int(value * 100)
                 if not is_bonus and not allow_overdraft and cents > balance_cents:
                     feedback.configure(text=f"余额不足，当前可用 {balance:.2f} {unit}。")
                     return
-                result[0] = (f"{rounded:f}", raw_note.strip())
+                result = (f"{rounded:f}", raw_note.strip())
                 window.destroy()
 
             if presets:
@@ -174,84 +411,436 @@ class Desktop:
                     else "按超时时长一键补扣" if allow_overdraft
                     else "快捷兑换（点击直接扣减）"
                 )
-                ttk.Label(panel, text=section_title, foreground="#4b5563").pack(anchor="w", pady=(2, 6))
+                tk.Label(body, text=section_title, bg=PANEL_BG, fg=PANEL_MUTED, font=PANEL_FONT).pack(anchor="w", pady=(2, 6))
                 for name, cost in presets:
                     cost_cents = int(cost * 100)
-                    shortfall = Decimal(cost_cents - balance_cents) / 100
                     affordable = is_bonus or allow_overdraft or cost_cents <= balance_cents
-                    if is_bonus:
-                        label = f"{name}  ·  +{cost:g} {unit}"
-                    elif affordable:
-                        label = f"{name}  ·  {cost:g} {unit}"
-                    else:
-                        label = f"{name}  ·  {cost:g} {unit}（差 {shortfall:.2f}）"
-                    button = ttk.Button(panel, text=label,
-                                        command=lambda c=cost, n=name: validate_and_close(f"{c:f}", n))
+                    label = f"{name}  ·  {'+' if is_bonus else ''}{cost:g} {unit}"
+                    button = _dialog_button(body, label, lambda c=cost, n=name: validate_and_close(f"{c:f}", n))
+                    button.configure(anchor="w", justify="left", wraplength=wrap - 20)
                     if not affordable:
-                        button.state(["disabled"])
+                        shortfall = Decimal(cost_cents - balance_cents) / 100
+                        button.configure(text=f"{label}（差 {shortfall:.2f}）", state="disabled", takefocus=False, cursor="")
                     button.pack(fill="x", pady=(0, 5))
-                ttk.Separator(panel, orient="horizontal").pack(fill="x", pady=(8, 10))
+                ttk.Separator(body, orient="horizontal").pack(fill="x", pady=(8, 10))
 
             custom_title = "自定义加分" if is_bonus else "自定义补扣" if allow_overdraft else "自定义兑换"
-            ttk.Label(panel, text=custom_title, foreground="#4b5563").pack(anchor="w", pady=(0, 6))
-            form = ttk.Frame(panel)
+            tk.Label(body, text=custom_title, bg=PANEL_BG, fg=PANEL_MUTED, font=PANEL_FONT).pack(anchor="w", pady=(0, 6))
+            form = tk.Frame(body, bg=PANEL_CARD, padx=12, pady=6)
             form.pack(fill="x")
             form.columnconfigure(1, weight=1)
-            row = 0
+            min_entry = None
 
             if not is_bonus and allow_overdraft and minutes_rate is not None and minutes_rate > 0:
                 minutes_var = tk.StringVar()
-                ttk.Label(form, text="超刷分钟：").grid(row=row, column=0, sticky="w", pady=4, padx=(0, 8))
-                min_entry = ttk.Entry(form, textvariable=minutes_var)
-                min_entry.grid(row=row, column=1, sticky="ew", pady=4)
-                ttk.Label(form, text=f"（{minutes_rate:g} {unit}/小时）", foreground="#4b5563").grid(
-                    row=row, column=2, sticky="w", padx=(6, 0))
+                tk.Label(form, text="超刷分钟：", bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
+                    row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+                min_entry = ttk.Entry(form, textvariable=minutes_var, width=16, font=PANEL_FONT)
+                min_entry.grid(row=0, column=1, sticky="ew", pady=4, ipady=3)
+                tk.Label(form, text=f"（{minutes_rate:g} {unit}/小时）", bg=PANEL_CARD, fg=PANEL_MUTED, font=PANEL_FONT).grid(
+                    row=0, column=2, sticky="w", padx=(6, 0))
 
                 def on_minutes(*_):
-                    raw = minutes_var.get().strip()
-                    if not raw:
-                        return
                     try:
-                        mins = Decimal(raw)
+                        mins = Decimal(minutes_var.get().strip())
+                        if not mins.is_finite() or mins <= 0:
+                            return
+                        calc = (mins * minutes_rate / Decimal(60)).quantize(Decimal("0.01"), ROUND_HALF_UP)
                     except InvalidOperation:
                         return
-                    if mins > 0:
-                        calc = (mins * minutes_rate / Decimal(60)).quantize(Decimal("0.01"), ROUND_HALF_UP)
-                        if calc > 0:
-                            amount_var.set(f"{calc.normalize():f}")
-                            note_var.set(f"PC外超刷 {mins:g} 分钟")
+                    if calc > 0:
+                        amount_var.set(f"{calc.normalize():f}")
+                        note_var.set(f"PC外超刷 {mins:g} 分钟")
 
                 minutes_var.trace_add("write", on_minutes)
-                row += 1
 
             amount_label = f"增加{unit}：" if is_bonus else f"扣减{unit}："
-            ttk.Label(form, text=amount_label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 8))
-            amount_entry = ttk.Entry(form, textvariable=amount_var)
-            amount_entry.grid(row=row, column=1, columnspan=2, sticky="ew", pady=4)
-            row += 1
+            tk.Label(form, text=amount_label, bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
+                row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+            amount_entry = ttk.Entry(form, textvariable=amount_var, width=24, font=PANEL_FONT)
+            amount_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=4, ipady=3)
 
-            ttk.Label(form, text="说明备注：").grid(row=row, column=0, sticky="w", pady=4, padx=(0, 8))
-            note_entry = ttk.Entry(form, textvariable=note_var)
-            note_entry.grid(row=row, column=1, columnspan=2, sticky="ew", pady=4)
+            tk.Label(form, text="说明备注：", bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
+                row=2, column=0, sticky="w", pady=4, padx=(0, 8))
+            ttk.Entry(form, textvariable=note_var, width=24, font=PANEL_FONT).grid(
+                row=2, column=1, columnspan=2, sticky="ew", pady=4, ipady=3)
 
-            feedback.pack(fill="x", pady=(6, 6))
-            buttons = ttk.Frame(panel)
-            buttons.pack(fill="x", pady=(4, 0))
+            def submit() -> None:
+                validate_and_close(amount_var.get(), note_var.get())
+
             action_text = "确认加分" if is_bonus else "确认补扣" if allow_overdraft else "确认兑换"
-            ttk.Button(buttons, text=action_text,
-                       command=lambda: validate_and_close(amount_var.get(), note_var.get())).pack(side="right")
-            ttk.Button(buttons, text="取消", command=window.destroy).pack(side="right", padx=(0, 8))
+            _dialog_button(footer, action_text, submit, primary=True).pack(side="right")
+            _dialog_button(footer, "取消", window.destroy).pack(side="right", padx=(0, 8))
+            self._wait_dialog(window, body, min_entry or amount_entry, submit, min_body_width=wrap)
+        return result
 
-            window.bind("<Return>", lambda event: validate_and_close(amount_var.get(), note_var.get()))
-            window.bind("<Escape>", lambda event: window.destroy())
-            window.protocol("WM_DELETE_WINDOW", window.destroy)
-            window.lift()
-            window.grab_set()
-            amount_entry.focus_force()
-            window.wait_window()
-            return result[0]
-        finally:
-            self.modal = False
+    def close_panel(self) -> bool:
+        window = self._panel_window
+        if window is None:
+            return False
+        self._panel_window = None
+        for timer in (self._panel_focus_timer, self._panel_refresh_timer):
+            if timer is not None:
+                window.after_cancel(timer)
+        self._panel_focus_timer = self._panel_refresh_timer = None
+        window.destroy()
+        return True
+
+    def _choose_focus(self, state: FocusState) -> TodoItem | None:
+        current = state.current
+        candidates = [item for item in state.open_todos if item != current]
+        if not candidates:
+            return None
+        chosen = None
+        with self._modal_dialog("切换焦点", keep_panel=True) as (window, _, body, _footer, wrap):
+            def choose(item: TodoItem) -> None:
+                nonlocal chosen
+                chosen = item
+                window.destroy()
+
+            buttons = []
+            for item in candidates:
+                shell, btn = _framed_button(body, item.title, lambda item=item: choose(item),
+                                            anchor="w", justify="left", wraplength=wrap - 28)
+                shell.pack(fill="x", pady=2)
+                buttons.append(btn)
+
+            def submit() -> None:
+                button = window.focus_get()
+                if button in buttons:
+                    button.invoke()
+
+            self._wait_dialog(window, body, buttons[0], submit, min_body_width=wrap, max_body_height=360)
+        return chosen
+
+    def _confirm_focus_analysis(self, focus: TodoItem, analysis: FocusAnalysis) -> FocusDecision | None:
+        chosen = None
+        primary = {"do_now": "adopt", "defer": "defer", "drop": "drop"}[analysis.verdict]
+        with self._modal_dialog("AI 审视拆解", keep_panel=True) as (window, _, body, footer, wrap):
+            def choose(action: FocusDecision) -> None:
+                nonlocal chosen
+                chosen = action
+                window.destroy()
+
+            for text, color in ((f"🎯 {focus.title}", PANEL_GREEN),
+                                (analysis.verdict_label, FOCUS_COLORS[analysis.verdict_label]),
+                                (analysis.reason, PANEL_INK),
+                                *((f"•  {step}", PANEL_INK) for step in analysis.steps)):
+                tk.Label(body, text=text, fg=color, bg=PANEL_CARD, font=PANEL_FONT, wraplength=wrap - 24,
+                         anchor="w", justify="left").pack(fill="x", padx=12, pady=3)
+            ignore = _dialog_button(footer, "忽略", window.destroy, subtle=True)
+            ignore.pack(side="right")
+            buttons = [ignore]
+            for action, label in (("drop", "砍掉"), ("defer", "延后"), ("adopt", "采纳并写入笔记")):
+                button = _dialog_button(footer, label, lambda action=action: choose(action), primary=action == primary)
+                button.pack(side="right", padx=(0, 5))
+                buttons.append(button)
+
+            def submit() -> None:
+                button = window.focus_get()
+                if button in buttons:
+                    button.invoke()
+
+            self._wait_dialog(window, body, ignore, submit, min_body_width=wrap)
+        return chosen
+
+    def toggle_panel(self, primary: tuple[PanelAction, ...], secondary: tuple[tuple[str, Callable[[], None]], ...], *,
+                     summary: Callable[[], tuple[str, int, str]], unit: str,
+                     enqueue: Callable[[Callable[[], None]], None], todo: Callable[[str], bool] | None,
+                     activate: Callable[[int], bool], focus_settings: JournalSettings | None = None,
+                     analyze_focus: Callable[[FocusState, Callable[[FocusAnalysis | str], None]], None] | None = None) -> None:
+        if self.close_panel() or self.modal or self.root.grab_current() is not None:
+            return
+        if self.quiz_window_visible():
+            self.focus_quiz_window()
+            return
+        if self._browse_window is not None:
+            self.focus_browse_guard()
+            return
+
+        initial_status = summary()
+        window = tk.Toplevel(self.root)
+        self._panel_window = window
+        window.withdraw()
+        window.title("快捷面板")
+        window.resizable(False, False)
+        window.attributes("-topmost", True)
+        bg, green, muted, card = PANEL_BG, PANEL_GREEN, PANEL_MUTED, PANEL_CARD
+        font = PANEL_FONT
+        scale = window.winfo_fpixels("1i") / 96
+        panel = tk.Frame(window, bg=bg, padx=18, pady=16)
+        panel.pack(fill="both", expand=True)
+
+        header = tk.Frame(panel, bg=green, padx=14, pady=9)
+        header.pack(fill="x")
+        status = tk.Label(header, bg=green, fg="white", font=(font[0], 11, "bold"),
+                          wraplength=round(442 * scale), justify="left", anchor="w")
+        status.pack(fill="x")
+        balance = tk.Label(header, bg=green, font=font, anchor="w")
+        balance.pack(fill="x")
+
+        focus_card = tk.Frame(panel, bg=card, padx=10, pady=6, highlightthickness=1, highlightbackground=PANEL_BORDER)
+        if focus_settings is not None:
+            focus_card.pack(fill="x", pady=(10, 5))
+        if focus_settings is None:
+            task_title = "记一条待办" if todo is not None else "启用 Obsidian 日记后即可记待办"
+            tk.Label(panel, text=task_title, bg=bg, fg=green, font=font).pack(anchor="w", pady=(12, 4))
+        task = tk.Frame(panel, bg=bg)
+        task.pack(fill="x", pady=(0, 12))
+        entry = ttk.Entry(task, width=28, font=(font[0], 12), state="normal" if todo is not None else "disabled")
+        entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+        def perform(action: Callable[[], None]) -> str:
+            self.close_panel()
+            enqueue(action)
+            return "break"
+
+        def button(parent: tk.Frame, text: str, command: Callable[[], object], *, large: bool = False,
+                   primary: bool = False) -> tk.Button:
+            btn_bg, btn_fg = (green, "white") if primary else (card, green)
+            hover_bg = PANEL_GREEN_HOVER if primary else PANEL_TINT
+            border = green if primary else "#d8e6e0"
+            hover_border = PANEL_GREEN_HOVER if primary else PANEL_BORDER_STRONG
+            widget = tk.Button(parent, text=text, command=command, bg=btn_bg, fg=btn_fg,
+                               activebackground="#226555" if primary else "#dcece5",
+                               activeforeground=btn_fg, font=(font[0], 11, "bold") if large else font,
+                               width=25 if large else 0, height=2 if large else 0, anchor="w", justify="left",
+                               wraplength=round(210 * scale) if large else 0, padx=10, pady=5,
+                               relief="flat", highlightthickness=1, highlightbackground=border,
+                               highlightcolor=green, takefocus=True, cursor="hand2")
+            _bind_hover(widget, bg=btn_bg, hover_bg=hover_bg, border=border, hover_border=hover_border)
+            widget.bind("<Return>", lambda event: widget.invoke())
+            return widget
+
+        def submit(_event=None) -> str:
+            if todo is not None and todo(entry.get()):
+                self.close_panel()
+            return "break"
+
+        record = button(task, "记录", submit, primary=True)
+        if todo is None:
+            record.configure(state="disabled", takefocus=False, bg="#e4ece8", highlightbackground="#d8e6e0")
+        record.pack(side="right", fill="y")
+        entry.bind("<Return>", submit)
+
+        focus_view = None
+        reviewing = None
+        focus_feedback = tk.StringVar(master=window)
+
+        def draw_focus(state: FocusState) -> None:
+            nonlocal focus_view
+            focus_view = state
+            previous = window.focus_get()
+            if previous is not None and str(previous).startswith(f"{focus_card}."):
+                entry.focus_set()
+            for child in focus_card.winfo_children():
+                child.destroy()
+            focus = state.current
+            todos = state.open_todos
+            tk.Label(focus_card, textvariable=focus_feedback, bg=card, fg=muted, font=(font[0], 9),
+                     anchor="w", justify="left", wraplength=round(410 * scale)).pack(side="bottom", fill="x")
+
+            def label(text: str, color: str = green, *, bold: bool = False) -> None:
+                tk.Label(focus_card, text=text, bg=card, fg=color, anchor="w",
+                         font=(font[0], 9, "bold" if bold else "normal")).pack(fill="x")
+
+            def action(parent: tk.Frame, text: str, run: Callable[[], None], *, primary: bool = False) -> tk.Button:
+                btn = _dialog_button(parent, text, run, primary=primary, padx=6, pady=2)
+                btn.bind("<Return>", lambda _event: btn.invoke())
+                return btn
+
+            def select(item: TodoItem, source: FocusState) -> None:
+                path = set_focus(focus_settings, item.line_index, source.when, expected=item) if _is_today(source) else None
+                changed(path is not None)
+
+            def choose() -> None:
+                source = read_focus_state(focus_settings)
+                item = self._choose_focus(source)
+                if self._panel_window is not window:
+                    return
+                if item is not None:
+                    select(item, source)
+                entry.focus_force()
+
+            if focus is None:
+                label("当前焦点", bold=True)
+                for item in todos[:5]:
+                    btn = action(focus_card, _one_line(item.title, 34), lambda item=item: select(item, state))
+                    btn.configure(anchor="w")
+                    btn.pack(fill="x", pady=(2, 0))
+                if not todos:
+                    label("在下方输入一条待办并锁定焦点", muted)
+                if len(todos) > 5:
+                    action(focus_card, "更多待办", choose).pack(anchor="w", pady=(2, 0))
+                return
+
+            label(f"🎯 {_one_line(focus.title, 33)}", bold=True)
+            if focus.necessity:
+                color = FOCUS_COLORS.get(focus.necessity.split(" — ", 1)[0], muted)
+                label(f"必要性：{_one_line(focus.necessity, 32)}", color)
+            next_step = focus.next_step
+            first = max(0, focus.steps.index(next_step) - 3) if next_step is not None else 0
+            for index, step in enumerate(focus.steps[first:first + 4], first):
+                mark = "✓" if step.done else "□"
+
+                def toggle(index=index) -> None:
+                    path = toggle_focus_step(focus_settings, index, state.when, expected=focus) if _is_today(state) else None
+                    changed(path is not None)
+
+                btn = action(focus_card, f"{mark}  {_one_line(step.text, 30)}", toggle)
+                btn.configure(anchor="w")
+                btn.pack(fill="x", pady=(2, 0))
+
+            def review() -> None:
+                nonlocal reviewing
+                reviewing = state
+                review_button.configure(state="disabled")
+                focus_feedback.set("正在审视当前焦点…")
+
+                def ready(outcome: FocusAnalysis | str) -> None:
+                    nonlocal reviewing
+                    if self._panel_window is not window or reviewing is not state:
+                        return
+                    reviewing = None
+                    fresh = read_focus_state(focus_settings)
+                    if self.modal or not _is_today(state) or fresh.current != focus:
+                        changed(False)
+                        return
+                    if isinstance(outcome, str):
+                        focus_feedback.set(outcome)
+                        draw_focus(fresh)
+                        center_panel()
+                        return
+                    decision = self._confirm_focus_analysis(focus, outcome)
+                    if self._panel_window is not window:
+                        return
+                    if decision is None:
+                        changed(True)
+                    elif not _is_today(state):
+                        changed(False)
+                    elif decision == "adopt":
+                        changed(apply_focus_analysis(focus_settings, verdict_label=outcome.verdict_label,
+                                                     reason=outcome.reason, steps=outcome.steps,
+                                                     when=state.when, expected=focus) is not None)
+                    elif decision in ("defer", "drop"):
+                        resolve(defer_focus if decision == "defer" else drop_focus)
+                    entry.focus_force()
+
+                analyze_focus(state, ready)
+
+            def resolve(edit) -> None:
+                path = edit(focus_settings, state.when, expected=focus) if _is_today(state) else None
+                changed(path is not None)
+
+            actions = tk.Frame(focus_card, bg=card)
+            actions.pack(fill="x", pady=(5, 0))
+            review_button = action(actions, "AI 审视拆解", review, primary=True)
+            review_button.pack(side="left", padx=(0, 4))
+            if reviewing is not None or analyze_focus is None:
+                review_button.configure(state="disabled")
+            switch = action(actions, "切换", choose)
+            switch.pack(side="left", padx=(0, 4))
+            if len(todos) == 1:
+                switch.configure(state="disabled")
+            for text, edit in (("完成", complete_focus), ("延后", defer_focus), ("砍掉", drop_focus)):
+                action(actions, text, lambda edit=edit: resolve(edit)).pack(side="left", padx=(0, 4))
+
+        def changed(ok: bool) -> None:
+            focus_feedback.set("" if ok else FOCUS_WRITE_ERROR)
+            draw_focus(read_focus_state(focus_settings))
+            center_panel()
+
+        def record_focus(_event=None) -> str:
+            if entry.get().strip():
+                path = append_todo(focus_settings, entry.get(), set_as_focus=True)
+                if path is not None:
+                    entry.delete(0, "end")
+                changed(path is not None)
+            return "break"
+
+        if focus_settings is not None:
+            button(task, "设为焦点", record_focus).pack(side="right", fill="y", padx=(0, 5))
+            entry.bind("<Shift-Return>", record_focus)
+
+        grid = tk.Frame(panel, bg=bg)
+        grid.pack(fill="x")
+        grid.columnconfigure((0, 1), weight=1, uniform="action")
+        action_buttons = []
+        for index, (_, action) in enumerate(primary, 1):
+            run = lambda action=action: perform(action)
+            widget = button(grid, "", run, large=True)
+            widget.grid(row=(index - 1) // 2, column=(index - 1) % 2, sticky="ew", padx=3, pady=3)
+            action_buttons.append(widget)
+            window.bind(f"<KeyPress-{index}>", lambda event, run=run: run() if event.widget is not entry else None)
+            for modifier in ("Alt", "Control"):
+                shortcut = f"<{modifier}-KeyPress-{index}>"
+                handler = lambda event, run=run: run()
+                window.bind(shortcut, handler)
+                entry.bind(shortcut, handler)
+
+        footer = tk.Frame(panel, bg=bg)
+        footer.pack(fill="x", pady=(10, 0))
+        for label, action in secondary:
+            button(footer, label, lambda action=action: perform(action)).pack(side="left", padx=(0, 6))
+        hints = tk.Label(panel, bg=bg, fg=muted, font=font, anchor="w", justify="left")
+        hints.pack(fill="x", pady=(8, 0))
+
+        def refresh(initial: tuple[str, int, str] | None = None) -> None:
+            if self._panel_window is not window:
+                return
+            self._panel_refresh_timer = window.after(500, lambda: enqueue(refresh))
+            tracking, cents, hotkey = initial if initial is not None else summary()
+            status.configure(text=tracking)
+            balance.configure(text=f"可用余额  {amount_text(cents)} {unit}", fg="#ffb8ac" if cents < 0 else "#d9efe5")
+            for index, ((label, _), widget) in enumerate(zip(primary, action_buttons, strict=True), 1):
+                text = label() if callable(label) else label
+                widget.configure(text=f"{index}  {text.removesuffix('...')}")
+            todo_hint = "Enter 记待办 · " if todo is not None else ""
+            open_hint = f"{hotkey} 唤起" if hotkey else "托盘左键唤起"
+            hints.configure(text=f"{todo_hint}Alt/Ctrl+1–6 操作 · Esc 关闭\n{open_hint}")
+            if focus_settings is not None:
+                state = read_focus_state(focus_settings)
+                if focus_view is None or state.items != focus_view.items or state.when.date() != focus_view.when.date():
+                    draw_focus(state)
+                    center_panel()
+
+        def close_if_unfocused() -> None:
+            self._panel_focus_timer = None
+            focus = window.focus_displayof()
+            if not self.modal and (focus is None or focus.winfo_toplevel() is not window):
+                self.close_panel()
+
+        had_focus = False
+
+        def focus_in(_event) -> None:
+            nonlocal had_focus
+            had_focus = True
+            if self._panel_focus_timer is not None:
+                window.after_cancel(self._panel_focus_timer)
+                self._panel_focus_timer = None
+
+        def focus_out(_event) -> None:
+            if had_focus and self._panel_window is window and self._panel_focus_timer is None:
+                # The tray's left-button release may arrive just after focus leaves the panel.
+                self._panel_focus_timer = window.after(250, close_if_unfocused)
+
+        def center_panel() -> None:
+            window.update_idletasks()
+            x = max(0, (window.winfo_screenwidth() - window.winfo_reqwidth()) // 2)
+            y = max(0, (window.winfo_screenheight() - window.winfo_reqheight()) // 2)
+            window.geometry(f"+{x}+{y}")
+
+        window.bind("<FocusIn>", focus_in)
+        window.bind("<FocusOut>", focus_out)
+        window.bind("<Escape>", lambda event: self.close_panel())
+        window.protocol("WM_DELETE_WINDOW", self.close_panel)
+        refresh(initial_status)
+        center_panel()
+        window.deiconify()
+        window.update_idletasks()
+        window.lift()
+        activate(window.winfo_id())
+        (entry if todo is not None else action_buttons[0]).focus_force()
 
     def _center_window(self, window: tk.Toplevel, width: int, height: int) -> None:
         screen_w = window.winfo_screenwidth()
@@ -278,6 +867,7 @@ class Desktop:
             self._busy_bar = None
 
     def _prepare_quiz_window(self, title: str, mode: str) -> tk.Toplevel:
+        self.close_panel()
         self._cancel_busy_state()
         window = self._quiz_window
         if window is not None and window.winfo_exists():
@@ -329,14 +919,20 @@ class Desktop:
     def show_busy(self, title: str, message: str, *, allow_cancel: bool = False, on_cancel=None) -> None:
         window = self._prepare_quiz_window(title, "busy")
         window.resizable(False, False)
-        panel = ttk.Frame(window, padding=20)
+        window.configure(bg=PANEL_BG)
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
         panel.pack(fill="both", expand=True)
 
-        footer = ttk.Frame(panel)
-        footer.pack(side="bottom", fill="x", pady=(12, 0))
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=9)
+        header.pack(side="top", fill="x", pady=(0, 12))
+        tk.Label(header, text=title, bg=PANEL_GREEN, fg=PANEL_CARD,
+                 font=(PANEL_FONT[0], 11, "bold"), anchor="w").pack(fill="x")
+
+        footer = tk.Frame(panel, bg=PANEL_BG)
+        footer.pack(side="bottom", fill="x", pady=(14, 0))
         elapsed_var = tk.StringVar(value="已等待 0 秒")
-        ttk.Label(footer, textvariable=elapsed_var, foreground="#6b7280",
-                  font=("Microsoft YaHei UI", 9)).pack(side="left")
+        tk.Label(footer, textvariable=elapsed_var, bg=PANEL_BG, fg=PANEL_MUTED,
+                 font=(PANEL_FONT[0], 9)).pack(side="left")
 
         def handle_close() -> None:
             if allow_cancel and on_cancel is not None:
@@ -346,11 +942,14 @@ class Desktop:
                 window.withdraw()
 
         btn_text = "取消" if allow_cancel else "后台等待"
-        ttk.Button(footer, text=btn_text, command=handle_close).pack(side="right")
+        _dialog_button(footer, btn_text, handle_close, padx=12, pady=5).pack(side="right")
 
-        ttk.Label(panel, text=message, wraplength=420, justify="left",
-                  font=("Microsoft YaHei UI", 10)).pack(side="top", fill="x", pady=(0, 12))
-        bar = ttk.Progressbar(panel, mode="indeterminate")
+        card = tk.Frame(panel, bg=PANEL_CARD, padx=14, pady=12,
+                        highlightthickness=1, highlightbackground=PANEL_BORDER)
+        card.pack(side="top", fill="x")
+        tk.Label(card, text=message, bg=PANEL_CARD, fg=PANEL_INK, wraplength=420, justify="left",
+                 anchor="w", font=PANEL_FONT).pack(side="top", fill="x", pady=(0, 10))
+        bar = ttk.Progressbar(card, mode="indeterminate", style="WorkLedger.Horizontal.TProgressbar")
         bar.pack(side="top", fill="x")
         bar.start(12)
         self._busy_bar = bar
@@ -370,8 +969,8 @@ class Desktop:
         window.protocol("WM_DELETE_WINDOW", handle_close)
         window.bind("<Escape>", lambda event: handle_close())
         window.update_idletasks()
-        width = max(460, window.winfo_reqwidth())
-        height = max(155, window.winfo_reqheight())
+        width = max(470, window.winfo_reqwidth())
+        height = max(185, window.winfo_reqheight())
         window.minsize(width, height)
         self._center_window(window, width, height)
         window.deiconify()
@@ -379,25 +978,131 @@ class Desktop:
         window.lift()
         window.focus_force()
 
-    def show_result(self, title: str, message: str) -> None:
+    def show_result(self, title: str, message: str, *, focus: FocusState | None = None, grade: Grade | None = None,
+                    focus_settings: JournalSettings | None = None) -> None:
         window = self._prepare_quiz_window(title, "result")
         window.resizable(False, False)
-        panel = ttk.Frame(window, padding=20)
+        window.configure(bg=PANEL_BG)
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
         panel.pack(fill="both", expand=True)
 
-        footer = ttk.Frame(panel)
-        footer.pack(side="bottom", fill="x", pady=(14, 0))
-        ttk.Button(footer, text="完成", command=self.close_quiz_window).pack(side="right")
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=9)
+        header.pack(side="top", fill="x", pady=(0, 12))
+        tk.Label(header, text=title, bg=PANEL_GREEN, fg=PANEL_CARD,
+                 font=(PANEL_FONT[0], 11, "bold"), anchor="w").pack(fill="x")
 
-        ttk.Label(panel, text=message, wraplength=460, justify="left",
-                  font=("Microsoft YaHei UI", 10)).pack(side="top", fill="both", expand=True)
+        footer = tk.Frame(panel, bg=PANEL_BG)
+        footer.pack(side="bottom", fill="x", pady=(14, 0))
+        done = _dialog_button(footer, "完成", self.close_quiz_window, primary=True, bold=True, padx=16, pady=6)
+        done.pack(side="right")
+
+        card = tk.Frame(panel, bg=PANEL_CARD, padx=14, pady=12,
+                        highlightthickness=1, highlightbackground=PANEL_BORDER)
+        card.pack(side="top", fill="both", expand=True)
+        tk.Label(card, text=message, bg=PANEL_CARD, fg=PANEL_INK, wraplength=460, justify="left",
+                 anchor="w", font=PANEL_FONT).pack(fill="both", expand=True)
+
+        goal_buttons: list[tk.Button] = []
+        current = focus.current if focus is not None else None
+        if current is not None and focus_settings is not None:
+            goal_status = grade.goal_status if grade is not None else ""
+            hint = grade.next_hint if grade is not None else ""
+            progress = {
+                "in_progress": "当前焦点正在推进",
+                "step_done": "✓ AI 判断当前子步已完成",
+                "drifted": "⚠ 本段似乎偏离当前焦点",
+            }.get(goal_status, "")
+            goal = tk.Frame(panel, bg=PANEL_TINT, padx=12, pady=8)
+            goal.pack(fill="x", pady=(8, 0))
+            target = tk.StringVar(value=f"🎯 {current.summary}")
+            tk.Label(goal, textvariable=target, bg=PANEL_TINT, fg=PANEL_GREEN, font=PANEL_FONT,
+                     wraplength=440, justify="left", anchor="w").pack(fill="x")
+            if progress or hint:
+                tk.Label(goal, text="\n".join(text for text in (progress, hint) if text), bg=PANEL_TINT,
+                         fg=PANEL_MUTED, font=PANEL_FONT, wraplength=440, justify="left", anchor="w").pack(fill="x")
+            feedback = tk.Label(goal, bg=PANEL_TINT, fg=PANEL_GREEN, font=PANEL_FONT, anchor="w")
+            feedback.pack(fill="x")
+            controls = tk.Frame(goal, bg=PANEL_TINT)
+            controls.pack(fill="x")
+
+            def report(text: str, *, error: bool = False) -> None:
+                feedback.configure(text=text, fg=PANEL_ERROR if error else PANEL_GREEN)
+                done.focus_set()
+
+            def advance(item: TodoItem) -> None:
+                nonlocal current
+                if not _is_today(focus):
+                    report(FOCUS_WRITE_ERROR, error=True)
+                    return
+                step = item.next_step
+                path = (toggle_focus_step(focus_settings, item.steps.index(step), focus.when, expected=item)
+                        if step is not None else complete_focus(focus_settings, focus.when, expected=item))
+                if path is None:
+                    report(FOCUS_WRITE_ERROR, error=True)
+                    return
+                updated = read_focus_state(focus_settings, focus.when).current if step is not None else None
+                current = None
+                if updated is not None and updated.line_index == item.line_index and updated.title == item.title:
+                    target.set(f"🎯 {updated.summary}")
+                    current = updated if updated.next_step is None else None
+                report("已勾选当前子步。" if step is not None else "已完成当前焦点。")
+                render_buttons()
+
+            switched = False
+
+            def switch_focus() -> None:
+                nonlocal current, switched
+                state = read_focus_state(focus_settings)
+                active = state.current
+                if not any(item != active for item in state.open_todos):
+                    report("今天没有其他未完成待办。")
+                    return
+                item = self._choose_focus(state)
+                if self._quiz_window is not window or self._quiz_mode != "result":
+                    return
+                if item is None:
+                    done.focus_set()
+                    return
+                path = set_focus(focus_settings, item.line_index, state.when, expected=item) if _is_today(state) else None
+                if path is None:
+                    report(FOCUS_WRITE_ERROR, error=True)
+                    return
+                switched, current = True, None
+                target.set(f"🎯 {item.summary}")
+                report("已切换焦点。")
+                render_buttons()
+
+            def render_buttons() -> None:
+                for btn in goal_buttons:
+                    btn.destroy()
+                goal_buttons.clear()
+                if current is not None:
+                    has_step = current.next_step is not None
+                    label = "✓ 勾选「当前子步」" if has_step else "✓ 完成当前焦点"
+                    btn = _dialog_button(controls, label, lambda item=current: advance(item),
+                                         primary=has_step and goal_status == "step_done", padx=9, pady=4)
+                    btn.pack(side="left", padx=(0, 5))
+                    goal_buttons.append(btn)
+                if goal_status == "drifted" and not switched:
+                    btn = _dialog_button(controls, "切换焦点", switch_focus, padx=9, pady=4)
+                    btn.pack(side="left")
+                    goal_buttons.append(btn)
+
+            render_buttons()
+
+        def submit(event) -> str:
+            if event.widget in goal_buttons:
+                event.widget.invoke()
+                return "break"
+            self.close_quiz_window()
+            return "break"
 
         window.protocol("WM_DELETE_WINDOW", self.close_quiz_window)
         window.bind("<Escape>", lambda event: self.close_quiz_window())
-        window.bind("<Return>", lambda event: self.close_quiz_window())
+        window.bind("<Return>", submit)
         window.update_idletasks()
-        width = max(460, window.winfo_reqwidth())
-        height = max(150, window.winfo_reqheight())
+        width = max(480, window.winfo_reqwidth())
+        height = max(185, window.winfo_reqheight())
         window.minsize(width, height)
         self._center_window(window, width, height)
         window.deiconify()
@@ -406,9 +1111,10 @@ class Desktop:
         window.focus_force()
 
     def quiz(self, title: str, questions: list[Question], complete, hint: str = "",
-             *, submit_label: str = "提交答案") -> None:
+             *, submit_label: str = "提交答案", focus_summary: str = "") -> None:
         window = self._prepare_quiz_window(title, "quiz")
-        panel = ttk.Frame(window, padding=18)
+        window.configure(bg=PANEL_BG)
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
         panel.pack(fill="both", expand=True)
 
         submitted = False
@@ -422,17 +1128,32 @@ class Desktop:
                 self.close_quiz_window()
             complete(answers)
 
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=10)
+        header.pack(side="top", fill="x", pady=(0, 12))
+        tk.Label(header, text=title, bg=PANEL_GREEN, fg=PANEL_CARD,
+                 font=(PANEL_FONT[0], 11, "bold"), anchor="w").pack(fill="x")
+        if focus_summary:
+            target, separator, step = focus_summary.partition(" · 下一步：")
+            anchor = f"{_one_line(target, 23)}{separator}{_one_line(step, 19)}" if separator else _one_line(target, 46)
+            tk.Label(header, text=f"🎯 {anchor}", bg=PANEL_GREEN, fg=PANEL_SUBTITLE,
+                     font=(PANEL_FONT[0], 9), anchor="w").pack(fill="x", pady=(3, 0))
+        hint_label = None
+        if hint:
+            hint_label = tk.Label(header, text=hint, bg=PANEL_GREEN, fg=PANEL_SUBTITLE, wraplength=560,
+                                  justify="left", anchor="w", font=(PANEL_FONT[0], 9))
+            hint_label.pack(fill="x", pady=(3, 0))
+
         # Pack bottom footer FIRST so submit/skip buttons can never be clipped by content or resizing.
-        footer = ttk.Frame(panel)
-        footer.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Separator(footer, orient="horizontal").pack(fill="x", pady=(0, 10))
-        feedback = ttk.Label(footer, text="", foreground="#a13525", wraplength=560, justify="left",
-                             font=("Microsoft YaHei UI", 9))
-        feedback.pack(fill="x", pady=(0, 6))
-        buttons = ttk.Frame(footer)
+        footer = tk.Frame(panel, bg=PANEL_BG)
+        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        tk.Frame(footer, bg=PANEL_BORDER, height=1).pack(fill="x", pady=(0, 10))
+        feedback = tk.Label(footer, text="", bg=PANEL_BG, fg=PANEL_ERROR, wraplength=560, justify="left",
+                            anchor="w", font=(PANEL_FONT[0], 9))
+        feedback.pack(fill="x", pady=(0, 4))
+        buttons = tk.Frame(footer, bg=PANEL_BG)
         buttons.pack(fill="x")
-        ttk.Label(buttons, text="Ctrl+Enter 提交 · Esc 跳过", foreground="#6b7280",
-                  font=("Microsoft YaHei UI", 9)).pack(side="left")
+        tk.Label(buttons, text="Ctrl+Enter 提交 · Esc 跳过", bg=PANEL_BG, fg=PANEL_MUTED,
+                 font=(PANEL_FONT[0], 9)).pack(side="left")
 
         editors: list[tk.Text] = []
 
@@ -446,37 +1167,33 @@ class Desktop:
                 return
             finish(answers)
 
-        ttk.Button(buttons, text=submit_label, command=submit).pack(side="right")
-        ttk.Button(buttons, text="跳过", command=lambda: finish(None)).pack(side="right", padx=(0, 8))
-
-        if hint:
-            ttk.Label(panel, text=hint, wraplength=560, justify="left", foreground="#4b5563",
-                      font=("Microsoft YaHei UI", 9)).pack(side="top", fill="x", pady=(0, 10))
+        _dialog_button(buttons, submit_label, submit, primary=True, bold=True, padx=14, pady=6).pack(side="right")
+        _dialog_button(buttons, "跳过", lambda: finish(None), subtle=True, padx=12, pady=6).pack(side="right", padx=(0, 8))
 
         # Scrollable middle container so long questions never push footer buttons out of view.
-        body_outer = ttk.Frame(panel)
+        body_outer = tk.Frame(panel, bg=PANEL_BG)
         body_outer.pack(side="top", fill="both", expand=True)
-        canvas = tk.Canvas(body_outer, highlightthickness=0, borderwidth=0)
-        scrollbar = ttk.Scrollbar(body_outer, orient="vertical", command=canvas.yview)
-        content = ttk.Frame(canvas)
+        canvas = tk.Canvas(body_outer, bg=PANEL_BG, highlightthickness=0, borderwidth=0, takefocus=False)
+        scrollbar = ttk.Scrollbar(body_outer, orient="vertical", command=canvas.yview, takefocus=False)
+        content = tk.Frame(canvas, bg=PANEL_BG)
         content_id = canvas.create_window((0, 0), window=content, anchor="nw")
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True)
 
-        question_labels: list[ttk.Label] = []
+        question_labels: list[tk.Label] = []
         suggestion_buttons: list[tk.Button] = []
         for index, question in enumerate(questions, start=1):
-            label = ttk.Label(content, text=f"{index}. {question['question']}", wraplength=560,
-                              justify="left", font=("Microsoft YaHei UI", 10))
+            label = tk.Label(content, text=f"{index}. {question['question']}", bg=PANEL_BG, fg=PANEL_INK,
+                             wraplength=560, justify="left", anchor="w", font=(PANEL_FONT[0], 10, "bold"))
             label.pack(fill="x", pady=(0, 6))
             question_labels.append(label)
-            editor = tk.Text(content, height=4, width=58, wrap="word", font=("Microsoft YaHei UI", 10), undo=False)
+            editor_shell, editor = _text_box(content, height=4, width=58, font=PANEL_FONT, undo=False)
             suggestions = question.get("suggestions") or []
             if suggestions:
-                sug_box = ttk.Frame(content)
+                sug_box = tk.Frame(content, bg=PANEL_BG)
                 sug_box.pack(fill="x", pady=(0, 8))
-                ttk.Label(sug_box, text="快捷起步（点一下填入，可直接提交或微调）：",
-                          foreground="#174b41", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 4))
+                tk.Label(sug_box, text="快捷起步（点一下填入，可直接提交或微调）：",
+                         bg=PANEL_BG, fg=PANEL_MUTED, font=(PANEL_FONT[0], 9)).pack(anchor="w", pady=(0, 5))
                 for text in suggestions[:3]:
                     def pick(chosen=text, target=editor):
                         target.delete("1.0", "end")
@@ -485,35 +1202,34 @@ class Desktop:
                         target.focus_set()
                         feedback.configure(text="")
 
-                    btn = tk.Button(
+                    shell, btn = _framed_button(
                         sug_box,
-                        text=f"→ {text}",
-                        command=pick,
+                        f"→  {text}",
+                        pick,
+                        bg=PANEL_CARD,
+                        fg=PANEL_GREEN,
+                        hover_bg=PANEL_TINT,
+                        hover_fg="#0f362e",
+                        active_bg=PANEL_TINT_HOVER,
+                        border=PANEL_BORDER,
+                        hover_border=PANEL_BORDER_STRONG,
+                        font=(PANEL_FONT[0], 9),
+                        padx=10,
+                        pady=6,
                         anchor="w",
                         justify="left",
                         wraplength=540,
-                        bg="#eef5f3",
-                        activebackground="#dcece7",
-                        fg="#174b41",
-                        activeforeground="#0f362e",
-                        relief="solid",
-                        bd=1,
-                        highlightthickness=0,
-                        padx=10,
-                        pady=5,
-                        cursor="hand2",
-                        font=("Microsoft YaHei UI", 9),
                     )
-                    btn.pack(fill="x", pady=(0, 4))
+                    shell.pack(fill="x", pady=(0, 5))
                     suggestion_buttons.append(btn)
-            editor.pack(fill="x", pady=(0, 12))
+            editor_shell.pack(fill="x", pady=(0, 14))
             editors.append(editor)
 
         def sync_scroll(*_):
             canvas.configure(scrollregion=canvas.bbox("all"))
             need_scroll = content.winfo_reqheight() > canvas.winfo_height() + 2
             if need_scroll and not scrollbar.winfo_ismapped():
-                scrollbar.pack(side="right", fill="y")
+                scrollbar.pack(side="right", fill="y", padx=(6, 0))
             elif not need_scroll and scrollbar.winfo_ismapped():
                 scrollbar.pack_forget()
 
@@ -524,6 +1240,8 @@ class Desktop:
                 label.configure(wraplength=wrap)
             for btn in suggestion_buttons:
                 btn.configure(wraplength=max(280, event.width - 28))
+            if hint_label is not None:
+                hint_label.configure(wraplength=max(300, event.width - 24))
             sync_scroll()
 
         content.bind("<Configure>", sync_scroll)
@@ -543,12 +1261,10 @@ class Desktop:
         screen_h = window.winfo_screenheight()
         max_h = max(360, screen_h - 140)
         desired_w = max(620, min(max(content.winfo_reqwidth() + 56, 620), screen_w - 80))
-        # Calculate full natural height from header + content + footer + panel padding.
-        footer_h = footer.winfo_reqheight() + 16
-        header_h = 34 if hint else 0
+        chrome_h = header.winfo_reqheight() + footer.winfo_reqheight() + 58
         body_h = content.winfo_reqheight() + 8
-        desired_h = min(max_h, max(300, body_h + footer_h + header_h + 44))
-        canvas.configure(height=max(120, min(body_h, max_h - footer_h - header_h - 44)))
+        desired_h = min(max_h, max(320, body_h + chrome_h))
+        canvas.configure(height=max(120, min(body_h, max_h - chrome_h)))
         window.minsize(560, min(desired_h, 320))
         self._center_window(window, desired_w, desired_h)
         window.deiconify()
@@ -572,7 +1288,8 @@ class Desktop:
         title = f"回到任务 · 轻提醒（{attempt}/{max_attempts}）"
         window = self._prepare_quiz_window(title, "followup")
         window.resizable(False, False)
-        panel = ttk.Frame(window, padding=18)
+        window.configure(bg=PANEL_BG)
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
         panel.pack(fill="both", expand=True)
 
         handled = False
@@ -592,48 +1309,58 @@ class Desktop:
             self.close_quiz_window()
             on_dismiss()
 
-        footer = ttk.Frame(panel)
-        footer.pack(side="bottom", fill="x", pady=(14, 0))
-        ttk.Label(footer, text="Enter 一键切回 · Esc 稍后", foreground="#6b7280",
-                  font=("Microsoft YaHei UI", 9)).pack(side="left")
-        ttk.Button(footer, text="一键切回工作", command=handle_return).pack(side="right")
-        ttk.Button(footer, text="稍后", command=handle_dismiss).pack(side="right", padx=(0, 8))
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=14, pady=9)
+        header.pack(side="top", fill="x", pady=(0, 12))
+        tk.Label(header, text=title, bg=PANEL_GREEN, fg=PANEL_CARD,
+                 font=(PANEL_FONT[0], 11, "bold"), anchor="w").pack(fill="x")
 
-        ttk.Label(
+        footer = tk.Frame(panel, bg=PANEL_BG)
+        footer.pack(side="bottom", fill="x", pady=(14, 0))
+        tk.Label(footer, text="Enter 一键切回 · Esc 稍后", bg=PANEL_BG, fg=PANEL_MUTED,
+                 font=(PANEL_FONT[0], 9)).pack(side="left")
+        _dialog_button(footer, "一键切回工作", handle_return, primary=True, bold=True, padx=14, pady=6).pack(side="right")
+        _dialog_button(footer, "稍后", handle_dismiss, subtle=True, padx=12, pady=6).pack(side="right", padx=(0, 8))
+
+        tk.Label(
             panel,
             text=f"刚才仍在娱乐页面停留了约 {stayed_minutes:.1f} 分钟，先切回去动手吧。",
+            bg=PANEL_BG,
+            fg=PANEL_INK,
             wraplength=440,
             justify="left",
-            font=("Microsoft YaHei UI", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+            anchor="w",
+            font=(PANEL_FONT[0], 10, "bold"),
+        ).pack(fill="x", pady=(0, 6))
 
         if deduction_minutes > 0:
-            ttk.Label(
+            tk.Label(
                 panel,
                 text=f"本次二次拉回已扣减当前区块 {deduction_minutes:.1f} 分钟。",
-                foreground="#a13525",
+                bg=PANEL_BG,
+                fg=PANEL_ERROR,
                 wraplength=440,
                 justify="left",
-                font=("Microsoft YaHei UI", 9),
-            ).pack(anchor="w", pady=(0, 10))
+                anchor="w",
+                font=(PANEL_FONT[0], 9),
+            ).pack(fill="x", pady=(0, 10))
 
-        card = tk.Frame(panel, bg="#174b41", bd=0)
+        card = tk.Frame(panel, bg=PANEL_GREEN, bd=0)
         card.pack(fill="x", pady=(2, 0))
-        inner = tk.Frame(card, bg="#eef5f3", padx=12, pady=10)
+        inner = tk.Frame(card, bg=PANEL_CARD, padx=12, pady=10)
         inner.pack(fill="both", expand=True, padx=(4, 1), pady=1)
         heading = "你刚才定好的最小一步：" if is_user_step else "打断前正在处理："
-        tk.Label(inner, text=heading, bg="#eef5f3", fg="#174b41",
-                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+        tk.Label(inner, text=heading, bg=PANEL_CARD, fg=PANEL_GREEN,
+                 font=(PANEL_FONT[0], 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
         clean_step = " ".join(step_text.strip().split())[:220] or "回到上一个工作窗口，先做 2 分钟热身"
-        tk.Label(inner, text=clean_step, bg="#eef5f3", fg="#111827",
-                 font=("Microsoft YaHei UI", 10), wraplength=410, justify="left", anchor="w").pack(fill="x")
+        tk.Label(inner, text=clean_step, bg=PANEL_CARD, fg=PANEL_INK,
+                 font=PANEL_FONT, wraplength=410, justify="left", anchor="w").pack(fill="x")
 
         window.protocol("WM_DELETE_WINDOW", handle_dismiss)
         window.bind("<Escape>", lambda event: handle_dismiss())
         window.bind("<Return>", lambda event: handle_return())
         window.update_idletasks()
-        width = max(480, window.winfo_reqwidth())
-        height = max(190, window.winfo_reqheight())
+        width = max(490, window.winfo_reqwidth())
+        height = max(220, window.winfo_reqheight())
         window.minsize(width, height)
         self._center_window(window, width, height)
         window.deiconify()
@@ -653,96 +1380,316 @@ class Desktop:
 
     def show_browse_guard(self, question: Question, background: str, todos: list[str], durations: tuple[int, ...],
                           complete: Callable[[BrowseAction, int, str], None], *, return_to_work: bool = False) -> None:
+        self.close_panel()
         self.close_browse_guard()
         window = tk.Toplevel(self.root)
         self._browse_window = window
         window.withdraw()
         window.title("有意放松 / 刷网页")
-        bg, card, ink, muted = "#172421", "#263a34", "#eef6f2", "#b8cec5"
-        font = ("Microsoft YaHei UI", 10)
-        panel = tk.Frame(window, bg=bg, padx=16, pady=14)
+        window.configure(bg=PANEL_BG)
+        font = PANEL_FONT
+        small_font = (font[0], 9)
+        small_bold = (font[0], 9, "bold")
+        scale = window.winfo_fpixels("1i") / 96
+
+        panel = tk.Frame(window, bg=PANEL_BG, padx=18, pady=16)
         panel.pack(fill="both", expand=True)
 
-        footer = tk.Frame(panel, bg=bg)
+        header = tk.Frame(panel, bg=PANEL_GREEN, padx=15, pady=11)
+        header.pack(side="top", fill="x", pady=(0, 12))
+        tk.Label(header, text="有意放松 / 刷网页", bg=PANEL_GREEN, fg=PANEL_CARD,
+                 font=(font[0], 11, "bold"), anchor="w").pack(fill="x")
+        context = tk.Label(header, text=background, bg=PANEL_GREEN, fg=PANEL_SUBTITLE,
+                           font=small_font, wraplength=round(520 * scale), justify="left", anchor="w")
+        context.pack(fill="x", pady=(3, 0))
+
+        default_hint = "点选一条或写一句收尾点 · Ctrl+Enter 有意继续 · Esc 关闭"
+        footer = tk.Frame(panel, bg=PANEL_BG)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
-        feedback = tk.Label(footer, text="写一句或点选一项 · Ctrl+Enter 有意继续", bg=bg, fg=muted, font=font)
-        feedback.pack(anchor="w", pady=(0, 6))
-        buttons = tk.Frame(footer, bg=bg)
+        tk.Frame(footer, bg=PANEL_BORDER, height=1).pack(fill="x", pady=(0, 10))
+        feedback = tk.Label(footer, text=default_hint, bg=PANEL_BG, fg=PANEL_MUTED, font=small_font,
+                            anchor="w", justify="left")
+        feedback.pack(fill="x", pady=(0, 8))
+        buttons = tk.Frame(footer, bg=PANEL_BG)
         buttons.pack(fill="x")
-        duration = ttk.Combobox(buttons, state="readonly", width=5, values=[str(minutes) for minutes in durations])
-        duration.current(0)
-        duration.pack(side="left")
-        tk.Label(buttons, text="分钟", bg=bg, fg=muted, font=font).pack(side="left", padx=(4, 8))
+
+        selected_duration = [0]
+        track_bg = "#e1ede8"
+        duration_track = tk.Frame(buttons, bg=track_bg, padx=2, pady=2,
+                                  highlightthickness=1, highlightbackground=PANEL_BORDER)
+        duration_track.pack(side="left", fill="y")
+        if len(durations) <= 5:
+            duration_buttons: list[tk.Button] = []
+
+            def select_duration(idx: int) -> None:
+                selected_duration[0] = idx
+                for pos, btn in enumerate(duration_buttons):
+                    active = pos == idx
+                    btn.configure(
+                        bg=PANEL_CARD if active else track_bg,
+                        fg=PANEL_GREEN if active else PANEL_MUTED,
+                        font=small_bold if active else small_font,
+                        highlightbackground=PANEL_BORDER_STRONG if active else track_bg,
+                    )
+
+            for idx, minutes in enumerate(durations):
+                pill = tk.Button(
+                    duration_track,
+                    text=f"{minutes}分",
+                    command=lambda i=idx: select_duration(i),
+                    bg=track_bg,
+                    fg=PANEL_MUTED,
+                    activebackground=PANEL_CARD,
+                    activeforeground=PANEL_GREEN,
+                    font=small_font,
+                    relief="flat",
+                    borderwidth=0,
+                    padx=9,
+                    pady=4,
+                    takefocus=True,
+                    highlightthickness=0,
+                    cursor="hand2",
+                )
+                pill.pack(side="left", padx=1)
+                _bind_hover(pill, bg=track_bg, hover_bg="#eef6f2", fg=PANEL_MUTED, hover_fg=PANEL_GREEN,
+                            active=lambda i=idx: selected_duration[0] == i)
+                duration_buttons.append(pill)
+            select_duration(0)
+        else:
+            duration_var = tk.StringVar(value=f"{durations[0]} 分钟")
+            menu_btn = tk.Menubutton(
+                duration_track,
+                textvariable=duration_var,
+                bg=PANEL_CARD,
+                fg=PANEL_GREEN,
+                activebackground=PANEL_TINT_HOVER,
+                activeforeground=PANEL_GREEN,
+                font=small_bold,
+                relief="flat",
+                padx=10,
+                pady=4,
+                cursor="hand2",
+                indicatoron=True,
+            )
+            menu = tk.Menu(menu_btn, tearoff=False, bg=PANEL_CARD, fg=PANEL_INK,
+                           activebackground=PANEL_TINT, activeforeground=PANEL_GREEN, font=small_font)
+            for idx, minutes in enumerate(durations):
+                def choose_duration(i=idx, m=minutes):
+                    selected_duration[0] = i
+                    duration_var.set(f"{m} 分钟")
+
+                menu.add_command(label=f"{minutes} 分钟", command=choose_duration)
+            menu_btn.configure(menu=menu)
+            menu_btn.pack(side="left")
 
         def finish(action: BrowseAction) -> str:
             answer = editor.get("1.0", "end-1c").strip() if action != "dismiss" else ""
             if action == "continue" and not answer:
-                feedback.configure(text="挑一句或写下这段时间想做什么。")
+                feedback.configure(text="请先点选一条，或写下这段时间想在哪一步收尾。", fg=PANEL_ERROR)
                 editor.focus_set()
                 return "break"
             if len(answer) > 500:
-                feedback.configure(text="这条表达最多 500 字。")
+                feedback.configure(text="这条表达最多 500 字。", fg=PANEL_ERROR)
                 return "break"
-            minutes = durations[duration.current()]
+            minutes = durations[selected_duration[0]]
             self.close_browse_guard()
             complete(action, minutes, answer)
             return "break"
 
-        ttk.Button(buttons, text="有意继续", command=lambda: finish("continue")).pack(side="left")
-        ttk.Button(buttons, text="今晚免打扰", command=lambda: finish("mute")).pack(side="right")
-        ttk.Button(buttons, text="收尾 / 切回工作" if return_to_work else "收尾 / 换件事做",
-                   command=lambda: finish("finish")).pack(side="right", padx=8)
+        _dialog_button(buttons, "有意继续", lambda: finish("continue"),
+                       primary=True, bold=True, padx=14, pady=5).pack(side="left", fill="y", padx=(8, 0))
+        _dialog_button(buttons, "今晚免打扰", lambda: finish("mute"),
+                       subtle=True, padx=10, pady=5).pack(side="right", fill="y")
+        finish_shell, _ = _framed_button(
+            buttons,
+            "收尾 / 切回工作" if return_to_work else "收尾 / 换件事做",
+            lambda: finish("finish"),
+            padx=12,
+            pady=5,
+        )
+        finish_shell.pack(side="right", fill="y", padx=(0, 6))
 
-        context = tk.Label(panel, text=background, bg=card, fg=muted, padx=10, pady=8, font=font,
-                           wraplength=520, justify="left", anchor="w")
-        context.pack(fill="x", pady=(0, 10))
-        body = tk.Frame(panel, bg=bg)
-        body.pack(fill="both", expand=True)
-        canvas = tk.Canvas(body, bg=bg, borderwidth=0, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(body, command=canvas.yview)
-        scrollbar.pack(side="right", fill="y")
+        body = tk.Frame(panel, bg=PANEL_BG)
+        body.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(body, bg=PANEL_BG, borderwidth=0, highlightthickness=0, takefocus=False)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview, takefocus=False)
         canvas.pack(side="left", fill="both", expand=True)
         canvas.configure(yscrollcommand=scrollbar.set)
-        content = tk.Frame(canvas, bg=bg)
+        content = tk.Frame(canvas, bg=PANEL_BG)
         body_id = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(body_id, width=event.width))
 
-        tk.Label(content, text=question["question"], bg=bg, fg=ink, font=(font[0], 12, "bold"), wraplength=510,
-                 anchor="w", justify="left").pack(fill="x", pady=(0, 8))
-        editor = tk.Text(content, height=4, width=40, wrap="word", font=font, bg=card, fg=ink,
-                         insertbackground=ink, padx=8, pady=6, borderwidth=0)
+        question_label = tk.Label(content, text=question["question"], bg=PANEL_BG, fg=PANEL_INK,
+                                  font=(font[0], 12, "bold"), wraplength=round(520 * scale),
+                                  anchor="w", justify="left")
+        question_label.pack(fill="x", pady=(2, 10))
+
+        choice_items: list[tuple[tk.Frame, tk.Frame | None, tk.Button, str, bool]] = []
+        suggestion_buttons: list[tk.Button] = []
+
+        def refresh_selection(*_) -> None:
+            current = editor.get("1.0", "end-1c").strip()
+            for shell, accent, btn, value, is_chip in choice_items:
+                selected = bool(current) and current == value
+                if selected:
+                    shell.configure(bg=PANEL_GREEN)
+                    if accent is not None:
+                        accent.configure(bg=PANEL_GREEN)
+                    btn.configure(bg=PANEL_TINT_HOVER if is_chip else PANEL_TINT,
+                                  fg=PANEL_GREEN, highlightbackground=PANEL_GREEN)
+                elif is_chip:
+                    shell.configure(bg="#c4dbd2")
+                    btn.configure(bg=PANEL_TINT, fg=PANEL_GREEN, highlightbackground="#c4dbd2")
+                else:
+                    shell.configure(bg=PANEL_BORDER)
+                    if accent is not None:
+                        accent.configure(bg=PANEL_CARD)
+                    btn.configure(bg=PANEL_CARD, fg=PANEL_INK, highlightbackground=PANEL_BORDER)
 
         def pick(text: str) -> None:
             editor.delete("1.0", "end")
             editor.insert("1.0", text)
+            editor.mark_set("insert", "end")
             editor.focus_set()
-            feedback.configure(text="Ctrl+Enter 有意继续 · Esc 关闭")
+            feedback.configure(text="已填入 · Ctrl+Enter 有意继续 · Esc 关闭", fg=PANEL_MUTED)
+            refresh_selection()
 
         for text in question.get("suggestions", []):
-            tk.Button(content, text=text, command=lambda chosen=text: pick(chosen), bg=card, fg=ink,
-                      activebackground="#365047", activeforeground=ink, anchor="w", padx=8, pady=4,
-                      cursor="hand2", relief="flat", font=font).pack(fill="x", pady=(0, 4))
-        if todos:
-            tasks = tk.Frame(content, bg=bg)
-            tasks.pack(fill="x", pady=(6, 4))
-            tk.Label(tasks, text="今日待办", bg=bg, fg=muted, font=font).grid(row=0, column=0, sticky="w", columnspan=2)
-            for index, text in enumerate(todos[:5]):
-                ttk.Button(tasks, text=text[:19] + ("…" if len(text) > 19 else ""),
-                           command=lambda chosen=text: pick(chosen)).grid(
-                    row=1 + index // 2, column=index % 2, sticky="w", padx=(0, 6), pady=2,
-                )
-        editor.pack(fill="x", pady=(6, 0))
+            shell = tk.Frame(content, bg=PANEL_BORDER, padx=1, pady=1)
+            shell.pack(fill="x", pady=(0, 6))
+            accent = tk.Frame(shell, bg=PANEL_CARD, width=3)
+            accent.pack(side="left", fill="y")
+            btn = tk.Button(
+                shell,
+                text=f"→  {text}",
+                command=lambda chosen=text: pick(chosen),
+                bg=PANEL_CARD,
+                fg=PANEL_INK,
+                activebackground=PANEL_TINT_HOVER,
+                activeforeground=PANEL_GREEN,
+                anchor="w",
+                justify="left",
+                wraplength=round(490 * scale),
+                padx=11,
+                pady=7,
+                cursor="hand2",
+                relief="flat",
+                borderwidth=0,
+                highlightthickness=0,
+                highlightbackground=PANEL_BORDER,
+                font=font,
+            )
+            btn.pack(side="left", fill="both", expand=True)
+            _bind_hover(btn, bg=PANEL_CARD, hover_bg="#f0f7f4", fg=PANEL_INK, hover_fg=PANEL_GREEN,
+                        border=PANEL_BORDER, hover_border=PANEL_BORDER_STRONG, shell=shell,
+                        active=lambda chosen=text: editor.get("1.0", "end-1c").strip() == chosen)
+            choice_items.append((shell, accent, btn, text, False))
+            suggestion_buttons.append(btn)
 
-        window.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-int(event.delta / 120), "units"))
+        if todos:
+            tasks = tk.Frame(content, bg=PANEL_BG)
+            tasks.pack(fill="x", pady=(6, 4))
+            tasks_head = tk.Frame(tasks, bg=PANEL_BG)
+            tasks_head.pack(fill="x", pady=(0, 6))
+            tk.Label(tasks_head, text="今日待办", bg=PANEL_BG, fg=PANEL_MUTED, font=small_bold).pack(side="left")
+            tk.Label(tasks_head, text="  ·  点选作为收尾后的下一步", bg=PANEL_BG, fg="#6d877c",
+                     font=small_font).pack(side="left")
+            chips = tk.Frame(tasks, bg=PANEL_BG)
+            chips.pack(fill="x")
+            has_focus = todos[0].startswith("🎯 ")
+            for index, text in enumerate(todos[:5]):
+                is_focus = has_focus and index == 0
+                chip_shell, chip = _framed_button(
+                    chips,
+                    text if is_focus else f"•  {_one_line(text, 21)}",
+                    lambda chosen=text: pick(chosen),
+                    bg=PANEL_TINT,
+                    fg=PANEL_GREEN,
+                    hover_bg=PANEL_TINT_HOVER,
+                    hover_fg=PANEL_GREEN,
+                    active_bg=PANEL_TINT_HOVER,
+                    border="#c4dbd2",
+                    hover_border=PANEL_GREEN,
+                    font=small_font,
+                    padx=10,
+                    pady=4,
+                    anchor="w",
+                    wraplength=round(460 * scale) if is_focus else 0,
+                    active=lambda chosen=text: editor.get("1.0", "end-1c").strip() == chosen,
+                )
+                choice_items.append((chip_shell, None, chip, text, True))
+                if is_focus:
+                    chip_shell.grid(row=0, column=0, columnspan=2, sticky="w", padx=(0, 8), pady=(0, 6))
+                    continue
+                offset = index - int(has_focus)
+                chip_shell.grid(row=offset // 2 + int(has_focus), column=offset % 2, sticky="w", padx=(0, 8), pady=(0, 6))
+
+        tk.Label(content, text="收尾计划 / 备注", bg=PANEL_BG, fg=PANEL_MUTED, font=small_bold,
+                 anchor="w").pack(fill="x", pady=(8, 4))
+        editor_shell, editor = _text_box(content, height=3, width=40, font=font)
+        editor_shell.pack(fill="x", pady=(0, 2))
+
+        def on_editor_change(_event=None) -> None:
+            if editor.get("1.0", "end-1c").strip():
+                feedback.configure(text=default_hint, fg=PANEL_MUTED)
+            refresh_selection()
+
+        editor.bind("<KeyRelease>", on_editor_change)
+
+        def sync_scroll(*_) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            need_scroll = content.winfo_reqheight() > canvas.winfo_height() + 2
+            if need_scroll and not scrollbar.winfo_ismapped():
+                scrollbar.pack(side="right", fill="y", padx=(6, 0))
+            elif not need_scroll and scrollbar.winfo_ismapped():
+                scrollbar.pack_forget()
+
+        def on_canvas_configure(event) -> None:
+            canvas.itemconfigure(body_id, width=event.width)
+            wrap = max(300, event.width - 6)
+            question_label.configure(wraplength=wrap)
+            for btn in suggestion_buttons:
+                btn.configure(wraplength=max(260, event.width - 32))
+            sync_scroll()
+
+        def on_panel_configure(event) -> None:
+            context.configure(wraplength=max(280, event.width - 66))
+
+        content.bind("<Configure>", sync_scroll)
+        canvas.bind("<Configure>", on_canvas_configure)
+        panel.bind("<Configure>", on_panel_configure)
+
+        def on_mousewheel(event) -> None:
+            if scrollbar.winfo_ismapped():
+                canvas.yview_scroll(-int(event.delta / 120), "units")
+
+        window.bind("<MouseWheel>", on_mousewheel)
         window.bind("<Escape>", lambda event: finish("dismiss"))
         window.bind("<Control-Return>", lambda event: finish("continue"))
         editor.bind("<Control-Return>", lambda event: finish("continue"))
         window.protocol("WM_DELETE_WINDOW", lambda: finish("dismiss"))
-        self._center_window(window, 620, 470 if todos else 365)
-        window.minsize(460, 260)
+
+        screen_w = window.winfo_screenwidth()
+        screen_h = window.winfo_screenheight()
+        desired_w = min(round(600 * scale), max(480, screen_w - 80))
+        inner_w = max(360, desired_w - 36)
+        canvas.configure(width=inner_w)
+        canvas.itemconfigure(body_id, width=inner_w)
+        context.configure(wraplength=max(280, inner_w - 30))
+        question_label.configure(wraplength=max(300, inner_w - 6))
+        for btn in suggestion_buttons:
+            btn.configure(wraplength=max(260, inner_w - 32))
+        window.update_idletasks()
+        chrome_h = header.winfo_reqheight() + footer.winfo_reqheight() + 56
+        body_h = content.winfo_reqheight() + 6
+        max_h = max(340, screen_h - 130)
+        desired_h = min(max_h, max(320, chrome_h + body_h))
+        canvas.configure(height=max(140, desired_h - chrome_h))
+        window.minsize(min(desired_w, round(500 * scale)), min(desired_h, 300))
+        self._center_window(window, desired_w, desired_h)
         window.attributes("-topmost", True)
         window.deiconify()
+        window.update_idletasks()
+        sync_scroll()
         self.focus_browse_guard()
         editor.focus_set()
 
@@ -913,6 +1860,7 @@ class Desktop:
         window.geometry(f"{width}x{height}+{x}+{y}")
 
     def stop(self) -> None:
+        self.close_panel()
         self.close_anchor_bar()
         self.close_browse_guard()
         self.close_quiz_window()

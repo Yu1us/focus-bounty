@@ -142,6 +142,10 @@ notepad config.json
 .\.venv\Scripts\python.exe main.py
 ```
 
+按 **Ctrl+Alt+W** 或左键单击托盘图标即可打开快捷面板，再操作一次或按 `Esc` 收起。启用 Obsidian 日记后，打开面板即可输入待办，按 `Enter` 保存。用 `Alt+1` 至 `Alt+6` 或 `Ctrl+1` 至 `Ctrl+6` 执行对应操作。焦点离开待办框后也可以直接按数字键。
+
+在 `config.json` 中修改 `panel.hotkey` 后重启生效。可组合 `Ctrl`、`Alt`、`Shift` 或 `Win` 与一个主键，例如 `Ctrl+Alt+Space`。设为 `""` 可禁用全局热键。
+
 右键系统托盘图标可进行 **立即结算、打开今日日记、日常奖励加分、兑换奖励、PC 外超刷补扣、查看账本变动、查看统计、处理待验证账目或退出**。
 
 **可选——注册为 ActivityWatch 模块随软件一起启动和退出：**

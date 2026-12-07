@@ -1,0 +1,726 @@
+from contextlib import closing
+from ctypes import WinDLL, byref, wintypes as w
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
+import json
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
+from time import time
+import tkinter as tk
+from tkinter import ttk
+import unittest
+
+from aw_tracker import Context, Snapshot, Span
+from config import JournalSettings, PanelSettings, ROOT, load_config, parse_hotkey
+from focus import build_block
+from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyListener
+from journal import daily_note_path, read_focus_state, read_open_todos
+from ledger import Ledger
+from llm_client import FocusAnalysis, Grade
+from main import App, Quiz, Recall
+from screen_capture import native
+from ui_popup import PANEL_GREEN
+
+
+EXAMPLE = ROOT / "config.example.json"
+TEST_HOTKEY = "Ctrl+Alt+F10"
+
+
+class PanelConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "config.json"
+        self.data = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+
+    def load(self):
+        self.path.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+        return load_config(self.path).panel
+
+    def test_default_override_and_disable(self):
+        default = PanelSettings("Ctrl+Alt+W")
+        self.assertEqual(self.load(), default)
+        self.data.pop("panel")
+        self.assertEqual(self.load(), default)
+        self.data["panel"] = {}
+        self.assertEqual(self.load(), default)
+        self.data["panel"] = {"hotkey": " Control + Shift + F8 "}
+        self.assertEqual(self.load().binding, (0x0006, 0x77))
+        self.assertEqual(self.load().hotkey, "Control + Shift + F8")
+        self.data["panel"] = {"hotkey": ""}
+        self.assertEqual(self.load().hotkey, "")
+        self.assertIsNone(self.load().binding)
+
+    def test_invalid_configuration(self):
+        for value in (None, [], "Alt+W", {"hotkey": 42}, {"hotkey": None}, {"hotkey": "Alt+F13"}):
+            with self.subTest(value=value):
+                self.data["panel"] = value
+                with self.assertRaisesRegex(ValueError, "panel"):
+                    self.load()
+
+    def test_virtual_keys_and_modifiers(self):
+        for shortcut, expected in {
+            "alT+SHIFT+w": (0x0005, 0x57), " Ctrl + Win + 0 ": (0x000A, 0x30),
+            "Control+Tab": (0x0002, 0x09), "alt+space": (0x0001, 0x20), "Ctrl+Enter": (0x0002, 0x0D),
+            "Shift+ESC": (0x0004, 0x1B), "Win+Left": (0x0008, 0x25), "Win+Alt+Ctrl+Shift+F1": (0x000F, 0x70),
+            "Alt+f12": (0x0001, 0x7B), "": None,
+        }.items():
+            with self.subTest(shortcut=shortcut):
+                self.assertEqual(parse_hotkey(shortcut), expected)
+
+    def test_invalid_combinations(self):
+        for shortcut in ("W", "Ctrl", "Ctrl+Shift", "Alt+", "+W", "Alt++W", "Hyper+W", "Alt+W+X",
+                         "Alt+F0", "Alt+F13", "Alt+F01", "Alt+中文", "Alt+AA", "Shift+shift+W", "Ctrl+Control+W"):
+            with self.subTest(shortcut=shortcut), self.assertRaisesRegex(ValueError, "panel.hotkey"):
+                parse_hotkey(shortcut)
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        settings = load_config(EXAMPLE)
+        settings = replace(settings, journal=JournalSettings(True, self.folder),
+                           capture=replace(settings.capture, enabled=False))
+        self.ledger = self.enterContext(closing(Ledger(self.folder / "ledger.sqlite3", settings.reward_per_hour)))
+        self.app = App(settings, self.ledger, monitoring=True, offline=True)
+        self.app.next_poll = float("inf")
+        self.ui = self.app.ui
+        self.addCleanup(self.ui.stop)
+
+    def open_panel(self):
+        self.app._toggle_panel()
+        self.ui.root.update()
+        window = self.ui._panel_window
+        self.assertIsNotNone(window)
+        return window
+
+    def wait_for_tk(self, millis):
+        elapsed = tk.BooleanVar(master=self.ui.root)
+        self.ui.root.after(millis, elapsed.set, True)
+        self.ui.root.wait_variable(elapsed)
+
+    def widgets(self, window):
+        for child in window.winfo_children():
+            yield child
+            yield from self.widgets(child)
+
+    def widget(self, kind, contains="", *, window=None):
+        return next(widget for widget in self.widgets(self.ui._panel_window if window is None else window)
+                    if isinstance(widget, kind) and (not contains or contains in widget.cget("text")))
+
+    def run_action(self):
+        self.app.actions.get(timeout=2)()
+
+    def run_dialog(self, action, inspect, *, parent=None):
+        root = self.ui.root
+        panel = self.ui._panel_window if parent is not None else None
+        errors = []
+        self.assertFalse(self.ui.modal)
+
+        def interact():
+            windows = [child for child in root.winfo_children() if isinstance(child, tk.Toplevel) and child is not parent]
+            try:
+                window, = windows
+                self.assertIs(self.ui._panel_window, panel)
+                self.assertTrue(self.ui.modal)
+                self.assertIs(root.grab_current(), window)
+                self.assertTrue(window.attributes("-topmost"))
+                user = WinDLL("user32")
+                work, bounds = w.RECT(), w.RECT()
+                get_work = native(user, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, w.LPRECT, w.UINT)
+                get_bounds = native(user, "GetWindowRect", w.BOOL, w.HWND, w.LPRECT)
+                self.assertTrue(get_work(0x0030, 0, byref(work), 0))
+                self.assertTrue(get_bounds(int(window.frame(), 0), byref(bounds)))
+                self.assertLessEqual(abs(bounds.left + bounds.right - work.left - work.right), 1)
+                self.assertLessEqual(abs(bounds.top + bounds.bottom - work.top - work.bottom), 1)
+                self.assertGreaterEqual(bounds.top, work.top)
+                self.assertLessEqual(bounds.bottom, work.bottom)
+                inspect(window)
+                self.assertFalse(window.winfo_exists())
+            except Exception as error:
+                errors.append(error)
+            finally:
+                for window in windows:
+                    if window.winfo_exists():
+                        window.destroy()
+
+        def after_map():
+            root.after(40, interact)
+
+        timer = root.after(0, after_map)
+        try:
+            result = action()
+        finally:
+            root.after_cancel(timer)
+        if errors:
+            raise errors[0]
+        self.assertFalse(self.ui.modal)
+        self.assertIsNone(root.grab_current())
+        self.assertIs(self.ui._panel_window, panel)
+        return result
+
+    def test_info_shows_title_and_content_and_closes(self):
+        for key in ("<Escape>", "<Return>", "WM_DELETE_WINDOW"):
+            with self.subTest(key=key):
+                self.open_panel()
+
+                def inspect(window):
+                    self.assertEqual(window.title(), "工作与奖励统计")
+                    title = self.widget(tk.Label, "工作与奖励统计", window=window)
+                    self.assertEqual(title.cget("bg"), "#174b41")
+                    content = self.widget(tk.Label, "专注 25 分钟", window=window)
+                    self.assertEqual(content.cget("bg"), "#ffffff")
+                    self.assertFalse(any(isinstance(item, ttk.Scrollbar) for item in self.widgets(window)))
+                    close = self.widget(tk.Button, "关闭", window=window)
+                    self.assertIs(window.focus_get(), close)
+                    if key == "WM_DELETE_WINDOW":
+                        window.tk.call(window.protocol(key))
+                        return
+                    close.event_generate(key)
+
+                self.run_dialog(lambda: self.ui.info("工作与奖励统计", "专注 25 分钟"), inspect)
+
+    def test_info_scrolls_ledger_records_with_mouse_wheel(self):
+        for index in range(15):
+            self.ledger.add_bonus("1", f"记录 {index + 1}")
+
+        def inspect(window):
+            self.assertEqual(window.title(), "账本变动记录")
+            self.widget(tk.Label, "最近 15 笔记录", window=window)
+            self.assertTrue(self.widget(ttk.Scrollbar, window=window).winfo_ismapped())
+            canvas = self.widget(tk.Canvas, window=window)
+            self.assertLess(canvas.yview()[1], 1)
+            canvas.event_generate("<MouseWheel>", delta=-120)
+            self.assertGreater(canvas.yview()[0], 0)
+            self.widget(tk.Button, "关闭", window=window).invoke()
+
+        self.run_dialog(self.app._show_redemptions, inspect)
+
+    def test_ask_focuses_entry_and_returns_text_or_none(self):
+        for key, expected in (("<Return>", " 取书 "), ("<Escape>", None)):
+            with self.subTest(key=key):
+                def inspect(window):
+                    self.assertEqual(window.title(), "记一条待办")
+                    self.widget(tk.Label, "写入今天的 Obsidian 日记", window=window)
+                    entry = self.widget(ttk.Entry, window=window)
+                    self.assertIs(window.focus_get(), entry)
+                    entry.insert(0, " 取书 ")
+                    entry.event_generate(key)
+
+                self.assertEqual(self.run_dialog(lambda: self.ui.ask("记一条待办", "写入今天的 Obsidian 日记"), inspect),
+                                 expected)
+
+    def test_redeem_and_bonus_presets_respect_balance(self):
+        for title, balance, options in (("兑换奖励", 300, {}), ("日常奖励加分", -200, {"is_bonus": True})):
+            with self.subTest(title=title):
+                def inspect(window):
+                    self.assertEqual(window.title(), title)
+                    amount = self.widget(ttk.Entry, window=window)
+                    self.assertIs(window.focus_get(), amount)
+                    unavailable = self.widget(tk.Button, "大额", window=window)
+                    balance_label = self.widget(tk.Label, "当前余额", window=window)
+                    if options:
+                        self.assertEqual(balance_label.cget("fg"), "#ffb8ac")
+                        self.assertEqual(unavailable.cget("state"), "normal")
+                        unavailable.invoke()
+                        return
+                    self.assertEqual(balance_label.cget("fg"), "#d9efe5")
+                    self.assertEqual(unavailable.cget("state"), "disabled")
+                    self.assertIn("差 2.00", unavailable.cget("text"))
+                    unavailable.invoke()
+                    self.assertTrue(window.winfo_exists())
+                    self.widget(tk.Button, "小额", window=window).invoke()
+
+                presets = [("小额", Decimal("2.5")), ("大额", Decimal("5"))]
+                expected = ("5.00", "大额") if options else ("2.50", "小额")
+                self.assertEqual(self.run_dialog(lambda: self.ui.redeem_dialog(title, balance, "积分", presets, **options),
+                                                 inspect), expected)
+
+    def test_overdraft_converts_minutes_and_keeps_focused_form_visible(self):
+        presets = [(f"超刷预设 {index}", Decimal("5")) for index in range(self.ui.root.winfo_screenheight() // 20)]
+
+        def inspect(window):
+            self.assertEqual(window.title(), "PC 外超刷补扣")
+            minutes, amount, note = [item for item in self.widgets(window) if isinstance(item, ttk.Entry)]
+            self.assertIs(window.focus_get(), minutes)
+            self.assertTrue(self.widget(ttk.Scrollbar, window=window).winfo_ismapped())
+            canvas = self.widget(tk.Canvas, window=window)
+            self.assertGreater(canvas.yview()[0], 0)
+            self.assertGreaterEqual(minutes.winfo_rooty(), canvas.winfo_rooty())
+            self.assertLessEqual(minutes.winfo_rooty() + minutes.winfo_height(), canvas.winfo_rooty() + canvas.winfo_height())
+            minutes.insert(0, "NaN")
+            self.assertEqual(amount.get(), "")
+            minutes.delete(0, "end")
+            minutes.insert(0, "30.5")
+            self.assertEqual(amount.get(), "5.59")
+            self.assertEqual(note.get(), "PC外超刷 30.5 分钟")
+            minutes.event_generate("<Tab>")
+            window.update()
+            self.assertIs(window.focus_get(), amount)
+            amount.event_generate("<Return>")
+
+        result = self.run_dialog(lambda: self.ui.redeem_dialog(
+            "PC 外超刷补扣", -120, "积分", presets, allow_overdraft=True, minutes_rate=Decimal("11")), inspect)
+        self.assertEqual(result, ("5.59", "PC外超刷 30.5 分钟"))
+
+    def test_redeem_validates_amount_and_cancels_with_escape(self):
+        def inspect(window):
+            amount = self.widget(ttk.Entry, window=window)
+            for value, feedback in (("", "请输入正数"), ("NaN", "请输入正数"), ("-1", "请输入正数"),
+                                    ("0", "请输入正数"), ("1.001", "最多两位小数"), ("3.01", "余额不足")):
+                with self.subTest(value=value):
+                    amount.delete(0, "end")
+                    amount.insert(0, value)
+                    amount.event_generate("<Return>")
+                    label = self.widget(tk.Label, feedback, window=window)
+                    self.assertEqual(label.cget("fg"), "#a13525")
+                    self.assertIs(self.ui.root.grab_current(), window)
+            amount.event_generate("<Escape>")
+
+        self.assertIsNone(self.run_dialog(lambda: self.ui.redeem_dialog("兑换奖励", 300, "积分", []), inspect))
+
+    def test_toggle_escape_focus_and_timer_cleanup(self):
+        window = self.open_panel()
+        entry = self.widget(ttk.Entry)
+        self.assertIs(window.focus_get(), entry)
+        self.assertTrue(window.attributes("-topmost"))
+        self.assertLess(abs(window.winfo_x() + window.winfo_width() / 2 - window.winfo_screenwidth() / 2), 16)
+        self.assertLess(abs(window.winfo_y() + window.winfo_height() / 2 - window.winfo_screenheight() / 2), 40)
+        refresh = self.ui._panel_refresh_timer
+        self.app._toggle_panel()
+        self.assertIsNone(self.ui._panel_window)
+        self.assertNotIn(refresh, self.ui.root.tk.call("after", "info"))
+        self.assertFalse(window.winfo_exists())
+        window = self.open_panel()
+        window.focus_get().event_generate("<Escape>")
+        self.assertIsNone(self.ui._panel_window)
+
+    def test_tab_stays_open_and_external_focus_dismisses(self):
+        window = self.open_panel()
+        window.focus_get().event_generate("<Tab>")
+        self.wait_for_tk(300)
+        self.assertIs(self.ui._panel_window, window)
+        self.assertIs(window.focus_get(), self.widget(tk.Button, "记录"))
+        other = tk.Toplevel(self.ui.root)
+        other.update_idletasks()
+        other.focus_force()
+        self.wait_for_tk(300)
+        self.assertIs(other.focus_get(), other)
+        self.assertIsNone(self.ui._panel_window)
+        self.assertIsNone(self.ui._panel_focus_timer)
+
+    def test_todo_entry_and_record_button_use_daily_note(self):
+        window = self.open_panel()
+        entry = self.widget(ttk.Entry)
+        entry.event_generate("<Return>")
+        self.assertIs(self.ui._panel_window, window)
+        entry.insert(0, "整理第 ")
+        entry.event_generate("<KeyPress-2>")
+        self.assertEqual(entry.get(), "整理第 2")
+        entry.event_generate("<Return>")
+        self.assertIsNone(self.ui._panel_window)
+        self.open_panel()
+        entry = self.widget(ttk.Entry)
+        self.assertEqual(entry.get(), "")
+        entry.insert(0, "寄快递")
+        self.widget(tk.Button, "记录").invoke()
+        self.assertIsNone(self.ui._panel_window)
+        self.assertEqual(read_open_todos(self.app.settings.journal), ["整理第 2", "寄快递"])
+
+    def test_focus_panel_selection_steps_switch_and_resolution(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        note.write_text("## 今日待办\n- [ ] 复核回放\n  - [ ] 检查丢帧\n- [ ] 整理资料\n", encoding="utf-8")
+        window = self.open_panel()
+        self.widget(tk.Button, "复核回放").invoke()
+        self.widget(tk.Label, "🎯 复核回放")
+        self.assertIs(self.ui._panel_window, window)
+        self.widget(tk.Button, "□  检查丢帧").invoke()
+        self.widget(tk.Button, "✓  检查丢帧")
+        self.assertTrue(read_focus_state(settings).current.steps[0].done)
+        self.run_dialog(self.widget(tk.Button, "切换").invoke,
+                        lambda modal: self.widget(tk.Button, "整理资料", window=modal).invoke(), parent=window)
+        self.widget(tk.Label, "🎯 整理资料")
+        self.widget(tk.Button, "延后").invoke()
+        self.assertIsNone(read_focus_state(settings).current)
+        self.widget(tk.Button, "整理资料").invoke()
+        self.widget(tk.Button, "砍掉").invoke()
+        self.assertIn("- [-] 整理资料", note.read_text(encoding="utf-8"))
+
+        entry = self.widget(ttk.Entry)
+        entry.focus_force()
+        entry.insert(0, "准备明天的演示")
+        entry.event_generate("<Shift-Return>")
+        self.assertEqual(entry.get(), "")
+        self.widget(tk.Label, "🎯 准备明天的演示")
+        self.widget(tk.Button, "完成").invoke()
+        self.assertIn("- [x] 准备明天的演示", note.read_text(encoding="utf-8"))
+        self.assertEqual(read_open_todos(settings), ["复核回放"])
+        self.assertIs(self.ui._panel_window, window)
+
+    def test_focus_ai_confirmation_requires_a_choice(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 查日志\n- [ ] 其他\n"
+        for verdict, label, choice, expected in (
+            ("do_now", "现在做", "忽略", source),
+            ("do_now", "现在做", "采纳并写入笔记", "必要性：现在做 — 今晚验收"),
+            ("defer", "建议延后", "延后", "- [ ] 修复回放"),
+            ("drop", "可砍掉", "砍掉", "- [-] 修复回放"),
+        ):
+            with self.subTest(verdict=verdict, choice=choice):
+                note.write_text(source, encoding="utf-8")
+                self.app.llm.analyze_focus = lambda *args, **kwargs: FocusAnalysis(verdict, "今晚验收", ("复现卡顿", "记录结果"))
+                window = self.open_panel()
+                self.assertTrue(self.app.actions.empty())
+                review = self.widget(tk.Button, "AI 审视拆解")
+                review.invoke()
+                self.assertEqual(review.cget("state"), "disabled")
+                self.assertEqual(note.read_text(encoding="utf-8"), source)
+
+                def inspect(modal):
+                    self.widget(tk.Label, label, window=modal)
+                    self.widget(tk.Label, "复现卡顿", window=modal)
+                    self.widget(tk.Label, "🎯 修复回放", window=modal)
+                    primary = {"do_now": "采纳并写入笔记", "defer": "延后", "drop": "砍掉"}[verdict]
+                    self.assertEqual(self.widget(tk.Button, primary, window=modal).cget("bg"), PANEL_GREEN)
+                    self.assertEqual(note.read_text(encoding="utf-8"), source)
+                    self.widget(tk.Button, choice, window=modal).invoke()
+
+                self.run_dialog(self.run_action, inspect, parent=window)
+                updated = note.read_text(encoding="utf-8")
+                self.assertIn(expected, updated)
+                self.assertIn("  - [x] 查日志", updated)
+                if choice == "采纳并写入笔记":
+                    self.assertIn("  - [ ] 记录结果", updated)
+                    self.widget(tk.Label, expected)
+                self.ui.close_panel()
+
+    def test_focus_ai_discards_results_for_closed_or_edited_panel(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        source = "## 今日待办\n- [ ] 🎯 旧焦点\n"
+        note.write_text(source, encoding="utf-8")
+        self.open_panel()
+        self.widget(tk.Button, "AI 审视拆解").invoke()
+        self.ui.close_panel()
+        self.run_action()
+        self.assertEqual(self.ui.root.winfo_children(), [])
+        self.assertEqual(note.read_text(encoding="utf-8"), source)
+
+        window = self.open_panel()
+        self.widget(tk.Button, "AI 审视拆解").invoke()
+        note.write_text(source.replace("旧焦点", "Obsidian 重命名"), encoding="utf-8")
+        self.run_action()
+        self.assertFalse(self.ui.modal)
+        self.assertIs(self.ui._panel_window, window)
+        self.widget(tk.Label, "🎯 Obsidian 重命名")
+        self.widget(tk.Label, "焦点已变化")
+        self.assertEqual(self.widget(tk.Button, "AI 审视拆解").cget("state"), "normal")
+
+    def test_regular_quiz_focus_result_marks_step_and_completes_in_place(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 验证帧率\n", encoding="utf-8")
+
+        def grade(questions, answers, scoring, **kwargs):
+            self.assertEqual(kwargs["focus"]["next_step"], "验证帧率")
+            return Grade(91, "提供了具体数据", "passed", "step_done", "记录验证结果")
+
+        self.app.llm.grade = grade
+        now = time()
+        block = build_block([Span(now - 180, now, Context("Code.exe", "回放", "work"))])
+        self.app._start_block(block, "focus")
+        self.run_action()
+        window = self.ui._quiz_window
+        self.widget(tk.Label, "🎯 修复回放 · 下一步：验证帧率", window=window)
+        self.widget(tk.Text, window=window).insert("1.0", "回放从 40 FPS 提升至 60 FPS")
+        self.widget(tk.Button, "提交答案", window=window).invoke()
+        self.run_action()
+        self.run_action()
+        self.assertIs(self.ui._quiz_window, window)
+        self.widget(tk.Label, "AI 判断当前子步已完成", window=window)
+        self.widget(tk.Label, "记录验证结果", window=window)
+        check = self.widget(tk.Button, "✓ 勾选「当前子步」", window=window)
+        self.assertEqual(check.cget("bg"), PANEL_GREEN)
+        self.assertFalse(read_focus_state(settings).current.steps[0].done)
+        check.invoke()
+        self.widget(tk.Label, "已勾选当前子步", window=window)
+        self.widget(tk.Button, "✓ 完成当前焦点", window=window).invoke()
+        self.assertIs(self.ui._quiz_window, window)
+        self.widget(tk.Label, "已完成当前焦点", window=window)
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("- [x] 修复回放\n  - [x] 验证帧率", text)
+        self.assertIn("- **聚焦目标**：修复回放 · 下一步：验证帧率", text)
+
+    def test_result_stale_actions_are_safe_and_drift_can_switch_focus(self):
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        source = "## 今日待办\n- [ ] 🎯 原任务\n  - [ ] 原子步\n- [ ] 新任务\n"
+        note.write_text(source, encoding="utf-8")
+        focus = read_focus_state(settings)
+        self.ui.show_result("工作区块已入账", "得分 90", focus=focus, focus_settings=settings,
+                            grade=Grade(90, "做了其他实际工作", "passed", "drifted"))
+        window = self.ui._quiz_window
+        updated = source.replace("[ ] 原子步", "[x] 原子步")
+        note.write_text(updated, encoding="utf-8")
+        self.widget(tk.Button, "勾选「当前子步」", window=window).invoke()
+        self.assertEqual(note.read_text(encoding="utf-8"), updated)
+        self.widget(tk.Label, "焦点已变化", window=window)
+        self.run_dialog(self.widget(tk.Button, "切换焦点", window=window).invoke,
+                        lambda modal: self.widget(tk.Button, "新任务", window=modal).invoke(), parent=window)
+        self.assertIs(self.ui._quiz_window, window)
+        self.widget(tk.Label, "已切换焦点", window=window)
+        self.assertEqual(read_focus_state(settings).current.title, "新任务")
+
+    def test_distraction_and_browse_prioritize_focus_next_step(self):
+        settings = self.app.settings.journal
+        daily_note_path(settings).write_text("## 今日待办\n- [ ] 其他待办\n- [ ] 🎯 修复回放\n  - [ ] 验证帧率\n", encoding="utf-8")
+        self.app.windows.return_to_work = lambda *args, **kwargs: True
+        now = time()
+        block = build_block([Span(now - 180, now, Context("Code.exe", "其他轨迹", "work"))])
+        quiz = Quiz("分心拉回", block.trace, recall=Recall("distraction", block))
+        self.app._start_quiz(quiz)
+        self.run_action()
+        window = self.ui._quiz_window
+        self.widget(tk.Label, "🎯 修复回放 · 下一步：验证帧率", window=window)
+        start = self.widget(tk.Button, "先核对「验证帧率」的现状", window=window)
+        start.invoke()
+        self.widget(tk.Button, "提交并切回工作", window=window).invoke()
+        self.run_action()
+        self.widget(tk.Label, "验证帧率 · 起步：", window=self.ui._anchor_window)
+        self.run_action()
+
+        quiz = Quiz("分心拉回", block.trace, recall=Recall("distraction", block))
+        self.app._start_quiz(quiz)
+        self.run_action()
+        self.widget(tk.Button, "跳过", window=self.ui._quiz_window).invoke()
+        self.run_action()
+        self.assertEqual(self.app.followup.next_step, "验证帧率")
+
+        page = Context("chrome.exe", "测试视频", "distraction", "chrome", "测试视频", "https://example.test/video")
+        snapshot = Snapshot(datetime.now().timestamp(), [], page, True, False, True, None, [], now - 200, True)
+        self.app._start_browse(snapshot, automatic=False)
+        self.run_action()
+        window = self.ui._browse_window
+        chip = self.widget(tk.Button, "🎯 修复回放 · 下一步：验证帧率", window=window)
+        self.assertEqual(chip.master.grid_info()["row"], 0)
+        self.assertIn("验证帧率", self.widget(tk.Label, "测试视频", window=window).cget("text"))
+
+    def test_disabled_and_failed_todo(self):
+        self.app.settings = replace(self.app.settings, journal=JournalSettings(), panel=PanelSettings(""))
+        self.app._start_panel_hotkey()
+        self.assertIsNone(self.app.hotkey)
+        self.open_panel()
+        self.assertTrue(self.widget(ttk.Entry).instate(["disabled"]))
+        self.assertEqual(self.widget(tk.Button, "记录").cget("state"), "disabled")
+        self.widget(tk.Label, "启用 Obsidian 日记")
+        self.ui.close_panel()
+        blocked = self.folder / "blocked"
+        blocked.touch()
+        self.app.settings = replace(self.app.settings, journal=JournalSettings(True, blocked))
+        window = self.open_panel()
+        entry = self.widget(ttk.Entry)
+        entry.insert(0, "稍后重试")
+        with self.assertLogs("journal", "WARNING"):
+            entry.event_generate("<Return>")
+        self.assertIs(self.ui._panel_window, window)
+        self.assertEqual(entry.get(), "稍后重试")
+
+    def test_actions_close_first_and_use_existing_app_operations(self):
+        self.app._enter_wrap_up(notify=False)
+        self.open_panel().focus_get().event_generate("<Control-KeyPress-1>")
+        self.assertIsNone(self.ui._panel_window)
+        self.run_action()
+        self.assertFalse(self.app._is_paused())
+
+        self.app._background = lambda task, complete, failure: complete(task())
+        self.open_panel().focus_get().event_generate("<Alt-KeyPress-2>")
+        self.run_action()
+        self.assertTrue(self.app.browse_open)
+        self.assertIsNone(self.ui._panel_window)
+        self.app._close_browse()
+
+        window = self.open_panel()
+        window.focus_get().event_generate("<Tab>")
+        self.ui.root.update()
+        window.focus_get().event_generate("<KeyPress-3>")
+        self.run_action()
+        self.assertGreater(self.app.checkpoint.browse_muted_until, time())
+
+        calls = []
+
+        def choose(title, balance, unit, presets, **options):
+            self.assertIsNone(self.ui._panel_window)
+            calls.append(title)
+            return "1", title
+
+        self.ui.redeem_dialog = choose
+        self.ledger.add_bonus("3", "准备余额")
+        for number, title, cents in ((4, "兑换奖励", 200), (5, "日常奖励加分", 300), (6, "PC 外超刷补扣", 200)):
+            with self.subTest(action=title):
+                self.open_panel()
+                button = self.widget(tk.Button, f"{number}  {title}")
+                button.focus_force()
+                self.ui.root.update()
+                button.event_generate("<Return>")
+                self.run_action()
+                self.assertEqual(calls[-1], title)
+                self.assertEqual(self.ledger.balance(), cents)
+
+        messages = []
+        self.ui.info = lambda title, message: messages.append((title, message))
+        for button, title in (("查看统计", "工作与奖励统计"), ("账本变动记录", "账本变动记录")):
+            self.open_panel()
+            self.widget(tk.Button, button).invoke()
+            self.assertIsNone(self.ui._panel_window)
+            self.run_action()
+            self.assertEqual(messages[-1][0], title)
+            self.assertTrue(messages[-1][1])
+        self.open_panel()
+        self.widget(tk.Button, "退出").invoke()
+        self.run_action()
+        self.assertTrue(self.app.quit)
+
+    def test_open_panel_refreshes_tracking_balance_and_labels(self):
+        window = self.open_panel()
+        balance = self.widget(tk.Label, "可用余额")
+        positive_color = balance.cget("fg")
+        self.app._tracking_status("区块 12.5 分钟")
+        self.app.pending_wrap_up = True
+        self.app._save_browse_state(replace(self.app.checkpoint, intentional_until=time() + 900,
+                                            browse_muted_until=time() + 1800))
+        self.ledger.redeem("2.5", "测试补扣", allow_overdraft=True)
+        self.wait_for_tk(550)
+        self.run_action()
+        self.assertIs(self.ui._panel_window, window)
+        self.assertIn("区块 12.5 分钟", self.widget(tk.Label, "有意继续至").cget("text"))
+        self.assertIn("-2.50", balance.cget("text"))
+        self.assertIn(self.app.settings.reward_unit, balance.cget("text"))
+        self.assertNotEqual(balance.cget("fg"), positive_color)
+        for label in ("今日收工（结算后生效）", "结束有意继续（至", "恢复刷网页守护"):
+            with self.subTest(label=label):
+                self.widget(tk.Button, label)
+        self.app._enter_wrap_up(notify=False)
+        self.app.aw_problem = "ActivityWatch 离线"
+        self.wait_for_tk(550)
+        self.run_action()
+        self.assertIn("自动恢复", self.widget(tk.Label, "今日已收工").cget("text"))
+        self.widget(tk.Label, "ActivityWatch 离线")
+        self.widget(tk.Button, "恢复计时（已收工）")
+
+    def test_modal_and_quiz_keep_their_focus(self):
+        self.ui.modal = True
+        self.app._request_panel()
+        self.assertTrue(self.app.actions.empty())
+        self.app._toggle_panel()
+        self.assertIsNone(self.ui._panel_window)
+        self.ui.modal = False
+        self.open_panel()
+        self.ui.show_busy("验收中", "正在准备题目")
+        self.assertIsNone(self.ui._panel_window)
+        self.app._toggle_panel()
+        self.ui.root.update()
+        self.assertIsNone(self.ui._panel_window)
+        self.assertTrue(self.ui.quiz_window_visible())
+        self.assertIs(self.ui.root.focus_get().winfo_toplevel(), self.ui._quiz_window)
+
+    def test_win32_hotkey_and_tray_default_share_the_panel_toggle(self):
+        self.app.settings = replace(self.app.settings, panel=PanelSettings(TEST_HOTKEY))
+        self.ui.start_tray([], self.app.actions.put, request_panel=self.app._request_panel,
+                           ready=self.app._start_panel_hotkey)
+        self.run_action()
+        listener = self.app.hotkey
+        self.addCleanup(listener.stop)
+        self.assertTrue(listener._queue_ready.wait(2))
+        self.assertTrue(listener._post(listener.native_id, WM_HOTKEY, HOTKEY_ID, 0))
+        self.run_action()
+        self.ui.root.update()
+        self.assertIsNotNone(self.ui._panel_window)
+        self.widget(tk.Label, f"{TEST_HOTKEY} 唤起")
+        self.assertTrue(next(iter(self.ui.icon.menu)).default)
+        self.ui.icon()
+        self.run_action()
+        self.assertIsNone(self.ui._panel_window)
+        listener.stop()
+        self.assertFalse(listener.is_alive())
+        self.assertFalse(listener.registered)
+
+    def test_hotkey_conflict_warns_and_panel_remains_available(self):
+        setting = PanelSettings(TEST_HOTKEY)
+        self.app.settings = replace(self.app.settings, panel=setting)
+        callbacks = Queue()
+        owner = HotkeyListener(setting.binding, lambda: callbacks.put("triggered"), callbacks.put)
+        owner.start()
+        self.addCleanup(owner.stop)
+        self.assertTrue(owner._queue_ready.wait(2))
+        self.assertTrue(owner._post(owner.native_id, WM_HOTKEY, HOTKEY_ID, 0))
+        self.assertEqual(callbacks.get(timeout=2), "triggered")
+        self.ui.start_tray([], self.app.actions.put, request_panel=self.app._request_panel,
+                           ready=self.app._start_panel_hotkey)
+        ready = self.app.actions.get(timeout=2)
+        notices = []
+        self.ui.icon.notify = lambda message, title: notices.append((title, message))
+        ready()
+        self.addCleanup(self.app.hotkey.stop)
+        with self.assertLogs("work-ledger", "WARNING") as log:
+            self.run_action()
+        self.assertTrue(any(TEST_HOTKEY in message for message in log.output))
+        self.assertFalse(self.app.hotkey.registered)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0][0], "快捷面板热键不可用")
+        self.assertIn(TEST_HOTKEY, notices[0][1])
+        self.ui.icon()
+        self.run_action()
+        self.widget(tk.Label, "托盘左键唤起")
+
+    def test_browse_guard_theme_pills_selection_and_actions(self):
+        results = []
+        question = {
+            "question": "这段休息想在哪一步收尾？",
+            "suggestions": ["到点起身倒杯水", "做完手头这件事就收尾"],
+        }
+        self.ui.show_browse_guard(
+            question,
+            "从托盘主动安排一段休息",
+            ["看学长论文找目标"],
+            (15, 30, 45),
+            lambda action, minutes, answer: results.append((action, minutes, answer)),
+            return_to_work=False,
+        )
+        self.ui.root.update()
+        window = self.ui._browse_window
+        self.assertIsNotNone(window)
+        self.assertFalse(any(isinstance(w, ttk.Button) or isinstance(w, ttk.Combobox) for w in self.widgets(window)))
+        self.assertFalse(self.widget(ttk.Scrollbar, window=window).winfo_ismapped())
+        self.widget(tk.Button, "有意继续", window=window).invoke()
+        self.assertEqual(results, [])
+        self.assertEqual(self.widget(tk.Label, "请先点选一条", window=window).cget("fg"), "#a13525")
+
+        suggestion = self.widget(tk.Button, "做完手头这件事就收尾", window=window)
+        suggestion.invoke()
+        self.assertEqual(suggestion.cget("highlightbackground"), "#174b41")
+        todo_chip = self.widget(tk.Button, "看学长论文找目标", window=window)
+        todo_chip.invoke()
+        self.assertEqual(todo_chip.cget("highlightbackground"), "#174b41")
+        self.widget(tk.Button, "30分", window=window).invoke()
+        self.widget(tk.Button, "有意继续", window=window).invoke()
+        self.assertIsNone(self.ui._browse_window)
+        self.assertEqual(results, [("continue", 30, "看学长论文找目标")])
+
+        self.ui.show_browse_guard(
+            question,
+            "已在网页停留 3.0 分钟",
+            [],
+            (10, 20),
+            lambda action, minutes, answer: results.append((action, minutes, answer)),
+            return_to_work=True,
+        )
+        self.ui.root.update()
+        window = self.ui._browse_window
+        self.widget(tk.Button, "收尾 / 切回工作", window=window).invoke()
+        self.assertEqual(results[-1], ("finish", 10, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

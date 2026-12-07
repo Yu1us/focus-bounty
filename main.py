@@ -22,10 +22,11 @@ from typing import TypeVar
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import DEFAULT_CONFIG, Settings, load_config
 from focus import Block, build_block, logical_day, logical_day_start, recall_penalty, split_by_day
-from journal import append_browse_note, append_todo, read_open_todos
+from hotkey import HotkeyListener
+from journal import FocusState, TodoItem, append_browse_note, append_todo, read_focus_state
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
-from llm_client import Grade, LLMClient, LLMError, Question, summarize_trace
+from llm_client import FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
 from ui_popup import BrowseAction, Desktop
 from window_control import WindowController, WindowRef
@@ -87,7 +88,17 @@ def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
     return ctx.app, ctx.title, ctx.browser
 
 
-def _fallback_topic(trace: list[dict[str, str | float]]) -> str:
+def _focus_context(item: TodoItem | None) -> FocusContext | None:
+    if item is None:
+        return None
+    remaining = [step.text for step in item.steps if not step.done]
+    return dict(title=item.title, necessity=item.necessity, next_step=remaining[0] if remaining else "",
+                remaining_steps=remaining)
+
+
+def _fallback_topic(trace: list[dict[str, str | float]], focus: TodoItem | None = None) -> str:
+    if focus is not None:
+        return focus.anchor
     summary = summarize_trace(trace)
     activities = summary.get("main_activities", [])
     if activities:
@@ -114,6 +125,7 @@ class Quiz:
     ended_at: float | None = None
     raw_seconds: float | None = None
     silent_grading: bool = False
+    focus: FocusState | None = None
 
 
 class App:
@@ -127,6 +139,7 @@ class App:
         self.tracker = AWTracker(settings) if monitoring else None
         self.capture = ScreenCapture(settings.capture) if monitoring and settings.capture.enabled else None
         self.windows = WindowController()
+        self.ui.activate_window = self.windows.activate
         self.checkpoint = ledger.checkpoint() if monitoring else None
         self.actions: Queue[Callable[[], None]] = Queue()
         self.capture_paused = Event()
@@ -142,6 +155,8 @@ class App:
         self.deferred_notices: list[tuple[str, str]] = []
         self.latest: Snapshot | None = None
         self.aw_problem = ""
+        self.tracking_text = "正在连接 ActivityWatch"
+        self.hotkey: HotkeyListener | None = None
         self.quiz: Quiz | None = None
         self.last_work_window: WindowRef | None = None
         self.last_distraction_window: WindowRef | None = None
@@ -180,7 +195,7 @@ class App:
                 ("日常奖励加分...", self._bonus),
                 ("PC 外超刷补扣...", self._deduct),
                 None,
-                ("账本变动记录", lambda: self.ui.info("账本变动记录", self.ledger.redemptions_text(unit))),
+                ("账本变动记录", self._show_redemptions),
             ]
             menu_items = [
                 (self._wrap_up_menu_text, self._toggle_wrap_up),
@@ -189,13 +204,14 @@ class App:
                 (self._browse_mute_menu_text, self._toggle_browse_mute),
                 None,
                 ("积分账本", ledger_submenu),
-                ("查看统计", lambda: self.ui.info("工作与奖励统计", self.ledger.stats("all", unit))),
+                ("查看统计", self._show_stats),
                 None,
                 ("退出", self.stop),
             ]
-            self.ui.start_tray(menu_items, self.actions.put)
+            self.ui.start_tray(menu_items, self.actions.put, request_panel=self._request_panel,
+                               ready=self._start_panel_hotkey)
             if self._is_paused():
-                self._tracking_status(self._pause_status_text())
+                self._tracking_status()
                 self.ui.refresh_menu()
                 log.info("托盘已启动（当前处于今日收工状态，%s 自动恢复）", self._resume_label())
             else:
@@ -210,6 +226,8 @@ class App:
             if self.timer is not None:
                 self.ui.root.after_cancel(self.timer)
             signal.signal(signal.SIGINT, previous)
+            if self.hotkey is not None:
+                self.hotkey.stop()
             self.ui.stop()
         return self.exit_code
 
@@ -245,7 +263,7 @@ class App:
                 self.capture_paused.set()
                 self.frames.clear()
                 if not self.quiz:
-                    self._tracking_status(self._pause_status_text(), now)
+                    self._tracking_status(now=now)
             if (not paused or self._browse_allowed(now)) and not self.polling and monotonic() >= self.next_poll:
                 self._poll()
         self.timer = self.ui.root.after(125, self._tick)
@@ -299,7 +317,7 @@ class App:
                 if not self._is_paused() and self.leisure_session is None:
                     self.ui.notify("ActivityWatch", message)
                 self.aw_problem = message
-            self._tracking_status(self._pause_status_text() if self._is_paused() else message)
+            self._tracking_status()
             self.latest = None
 
         self._background(read, complete, failure)
@@ -407,6 +425,7 @@ class App:
     def _show_followup_card(self, fu: DistractionFollowup, stayed_seconds: float, deduction: float) -> None:
         self.followup_open = True
         max_attempts = self.settings.triggers.followup_max_count
+        step_text = self._recall_anchor(fu.next_step, is_user_step=fu.is_user_step)
 
         def handle_return():
             self.windows.return_to_work(
@@ -419,7 +438,7 @@ class App:
             self.ui.close_quiz_window()
             self.followup_open = False
             self.ui.show_anchor_bar(
-                fu.next_step,
+                self._recall_anchor(fu.next_step, is_user_step=fu.is_user_step),
                 self.settings.triggers.warmup_seconds,
                 status="已切回工作，先坚持几分钟进入状态",
             )
@@ -444,7 +463,7 @@ class App:
             attempt=fu.attempts,
             max_attempts=max_attempts,
             stayed_minutes=stayed_seconds / 60,
-            step_text=fu.next_step,
+            step_text=step_text,
             is_user_step=fu.is_user_step,
             deduction_minutes=deduction / 60,
             on_return=handle_return,
@@ -506,11 +525,20 @@ class App:
             self._save_browse_state(replace(checkpoint, browse_muted_until=muted, intentional_until=until,
                                             intentional_note=checkpoint.intentional_note if until else ""))
 
-    def _tracking_status(self, text: str, now: float | None = None) -> None:
-        now = time() if now is None else now
+    def _tracking_label(self, now: float) -> str:
+        text = self.aw_problem or self.tracking_text
+        if self._is_paused(now):
+            text = self._pause_status_text()
+            if self.aw_problem:
+                text += f" · {self.aw_problem}"
         if self.checkpoint.intentional_until > now:
             text = f"有意继续至 {datetime.fromtimestamp(self.checkpoint.intentional_until):%H:%M} · {text}"
-        self.ui.status(text)
+        return text
+
+    def _tracking_status(self, text: str | None = None, now: float | None = None) -> None:
+        if text is not None:
+            self.tracking_text = text
+        self.ui.status(self._tracking_label(time() if now is None else now))
 
     def _observe_browse(self, snapshot: Snapshot, progress: float) -> bool:
         now = snapshot.now
@@ -582,7 +610,12 @@ class App:
             context.append("从托盘主动安排一段休息")
         prompt = BrowsePrompt(trace, " · ".join(context), " · ".join(banner or context), automatic)
         self.browse_prompt = prompt
-        todos = read_open_todos(self.settings.journal, datetime.fromtimestamp(now), limit=5)
+        state = read_focus_state(self.settings.journal, datetime.fromtimestamp(now))
+        focus = state.current
+        focus_context = _focus_context(focus)
+        todos = [f"🎯 {focus.summary}"] if focus is not None else []
+        todos.extend(item.title for item in state.open_todos if item != focus)
+        todos = todos[:5]
         renewals = self.browse_renewals if renewal_note is not None else 0
 
         def generated(question: Question) -> None:
@@ -615,9 +648,11 @@ class App:
         def failure(_error: Exception) -> None:
             if self.browse_prompt is prompt:
                 fallback = LLMClient(self.settings.llm, offline=True)
-                generated(fallback.generate_browse_checkin(prompt.trace, prompt.context, todos, renewals))
+                generated(fallback.generate_browse_checkin(prompt.trace, prompt.context, todos, renewals,
+                                                          focus=focus_context))
 
-        self._background(lambda: self.llm.generate_browse_checkin(prompt.trace, prompt.context, todos, renewals),
+        self._background(lambda: self.llm.generate_browse_checkin(prompt.trace, prompt.context, todos, renewals,
+                                                                 focus=focus_context),
                          generated, failure)
 
     def _finish_browse(self, prompt: BrowsePrompt, question: Question, action: BrowseAction, minutes: int, answer: str,
@@ -650,7 +685,7 @@ class App:
         append_browse_note(self.settings.journal, action=label, trace=prompt.trace, context_note=prompt.context,
                            question=question["question"], answer=answer, when=datetime.fromtimestamp(now))
         self.next_poll = 0
-        self._tracking_status(self._pause_status_text() if self._is_paused(now) else "正在追踪", now)
+        self._tracking_status(now=now)
 
     def _observe(self, snapshot: Snapshot) -> None:
         self._expire_browse_day(snapshot.now)
@@ -665,7 +700,7 @@ class App:
         self.latest = snapshot
         if self._is_paused(snapshot.now):
             self.capture_paused.set()
-            self._tracking_status(self._pause_status_text(), snapshot.now)
+            self._tracking_status(now=snapshot.now)
             if not self.ui.modal:
                 self._observe_browse(snapshot, 0.0)
             return
@@ -744,16 +779,76 @@ class App:
     def _pause_status_text(self) -> str:
         return f"今日已收工（{self._resume_label()} 自动恢复）"
 
+    def _start_panel_hotkey(self) -> None:
+        binding = self.settings.panel.binding
+        if binding is None:
+            return
+        listener = HotkeyListener(binding, self._request_panel,
+                                  lambda error: self.actions.put(lambda: self._panel_hotkey_failed(error)))
+        listener.start()
+        self.hotkey = listener
+
+    def _panel_hotkey_failed(self, error: int) -> None:
+        key = self.settings.panel.hotkey
+        log.warning("快捷面板热键 %s 不可用（Win32 错误 %s）", key, error)
+        self.ui.notify("快捷面板热键不可用", f"无法使用 {key}。可左键点击托盘图标，或修改 panel.hotkey 后重启。")
+
+    def _panel_summary(self) -> tuple[str, int, str]:
+        key = self.settings.panel.hotkey if self.hotkey is not None and self.hotkey.registered else ""
+        return self._tracking_label(time()), self.ledger.balance(), key
+
+    def _request_panel(self) -> None:
+        if not self.quit and not self.ui.modal:
+            self.actions.put(self._toggle_panel)
+
+    def _toggle_panel(self) -> None:
+        journal = self.settings.journal
+        self.ui.toggle_panel(
+            ((self._wrap_up_menu_text, self._toggle_wrap_up),
+             (self._intentional_menu_text, self._toggle_intentional),
+             (self._browse_mute_menu_text, self._toggle_browse_mute),
+             ("兑换奖励", self._redeem), ("日常奖励加分", self._bonus), ("PC 外超刷补扣", self._deduct)),
+            (("查看统计", self._show_stats), ("账本变动记录", self._show_redemptions), ("退出", self.stop)),
+            summary=self._panel_summary, unit=self.settings.reward_unit, enqueue=self.actions.put,
+            todo=self._record_todo if journal.enabled else None, activate=self.windows.activate,
+            focus_settings=journal if journal.enabled else None, analyze_focus=self._analyze_focus,
+        )
+
+    def _show_stats(self) -> None:
+        self.ui.info("工作与奖励统计", self.ledger.stats("all", self.settings.reward_unit))
+
+    def _show_redemptions(self) -> None:
+        self.ui.info("账本变动记录", self.ledger.redemptions_text(self.settings.reward_unit))
+
     def _add_todo(self) -> None:
         if not self.settings.journal.enabled:
             self.ui.notify("记一条待办", "启用 Obsidian 日记后即可记待办。")
             return
         text = self.ui.ask("记一条待办", "写入今天的 Obsidian 日记")
-        if not text or not text.strip():
-            return
+        if text is not None:
+            self._record_todo(text)
+
+    def _record_todo(self, text: str) -> bool:
+        if not text.strip():
+            return False
         path = append_todo(self.settings.journal, text)
         message = f"已记入 {path.name}" if path is not None else "未能写入今天的 Obsidian 日记。"
         self.ui.notify("记一条待办", message)
+        return path is not None
+
+    def _analyze_focus(self, state: FocusState, complete: Callable[[FocusAnalysis | str], None]) -> None:
+        focus = state.current
+        if focus is None:
+            return
+        block = build_block(self.latest.work) if self.latest is not None else None
+        others = [item.title for item in state.open_todos if item != focus]
+        self._background(
+            lambda: self.llm.analyze_focus(focus.title, [(step.text, step.done) for step in focus.steps], others,
+                                           local_time=f"{datetime.fromtimestamp(time()):%H:%M}",
+                                           trace=block.trace if block else None),
+            complete,
+            lambda error: complete(str(error) if isinstance(error, LLMError) else "AI 审视请求未完成。"),
+        )
 
     def _intentional_menu_text(self, _item=None) -> str:
         until = self.checkpoint.intentional_until
@@ -768,7 +863,7 @@ class App:
             self.distraction_resume_at = min(until, now)
             if until > now:
                 self.browse_cooldown_until = now + self.settings.browse_guard.cooldown_minutes * 60
-                self._tracking_status(self._pause_status_text() if self._is_paused(now) else "正在追踪", now)
+                self._tracking_status(now=now)
                 self.next_poll = 0
                 return
         if self.browse_prompt is not None:
@@ -833,10 +928,10 @@ class App:
         self.next_poll = 0.0
         self.next_capture = 0.0
         self.ui.refresh_menu()
+        self._tracking_status("区块 0.0 分钟", now)
         if automatic:
             log.info("已到达 %s，自动恢复工作计时", self._resume_label())
         else:
-            self._tracking_status("区块 0.0 分钟", now)
             self.ui.notify("恢复计时", "已提前结束收工状态，从现在起重新开始记录专注工时。")
 
     def _toggle_wrap_up(self) -> None:
@@ -938,6 +1033,8 @@ class App:
         self.quiz = quiz
         self.capture_paused.set()
         self.frames.clear()
+        quiz.focus = read_focus_state(self.settings.journal, datetime.fromtimestamp(quiz.ended_at or time()))
+        focus = _focus_context(quiz.focus.current)
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
 
         def generated(questions):
@@ -959,7 +1056,8 @@ class App:
         if quiz.show_loading or self.ui.quiz_window_visible():
             self.ui.show_busy(quiz.title, "正在根据最近工作记录生成验收题，请稍候…")
         self._background(
-            lambda: self.llm.generate(quiz.trace, frames, quiz.recall is not None, recall_trigger=recall_trigger),
+            lambda: self.llm.generate(quiz.trace, frames, quiz.recall is not None, recall_trigger=recall_trigger,
+                                      focus=focus),
             generated,
             lambda error: self._llm_failed(error) if self.quiz is quiz else None,
         )
@@ -975,7 +1073,16 @@ class App:
 
         is_distraction = bool(quiz.recall and quiz.recall.trigger == "distraction")
         submit_label = "提交并切回工作" if is_distraction else "提交答案"
-        self.ui.quiz(quiz.title, quiz.questions, answered, hint, submit_label=submit_label)
+        focus = quiz.focus.current if quiz.focus else None
+        self.ui.quiz(quiz.title, quiz.questions, answered, hint, submit_label=submit_label,
+                     focus_summary=focus.summary if focus is not None else "")
+
+    def _recall_anchor(self, step_text: str, *, is_user_step: bool) -> str:
+        focus = read_focus_state(self.settings.journal, datetime.fromtimestamp(time())).current
+        if focus is None:
+            return step_text
+        anchor = focus.anchor
+        return f"{anchor} · 起步：{step_text}" if is_user_step and step_text != anchor else anchor
 
     def _start_distraction_followup(self, quiz: Quiz, step_text: str, *, is_user_step: bool) -> None:
         if not self.monitoring or not quiz.recall:
@@ -997,7 +1104,8 @@ class App:
         is_distraction = bool(quiz.recall and quiz.recall.trigger == "distraction")
         if answers is None:
             if is_distraction:
-                self._start_distraction_followup(quiz, _fallback_topic(quiz.trace), is_user_step=False)
+                focus = read_focus_state(self.settings.journal, datetime.fromtimestamp(time())).current
+                self._start_distraction_followup(quiz, _fallback_topic(quiz.trace, focus), is_user_step=False)
             self._book(quiz)
             return
         quiz.answers = answers
@@ -1015,7 +1123,7 @@ class App:
             self.ui.close_quiz_window()
             on_close = (None if self.monitoring else self.stop)
             self.ui.show_anchor_bar(
-                step_text,
+                self._recall_anchor(step_text, is_user_step=True),
                 self.settings.triggers.warmup_seconds,
                 status="后台评阅中…",
                 on_close=on_close,
@@ -1026,19 +1134,21 @@ class App:
 
     def _grade(self, quiz: Quiz) -> None:
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
+        focus = _focus_context(quiz.focus.current if quiz.focus else None)
         self.ui.status("正在评阅作答…")
         if not quiz.silent_grading:
             self.ui.show_busy(quiz.title, "正在评阅你的作答，请稍候…")
         self._background(
             lambda: self.llm.grade(quiz.questions, quiz.answers, self.settings.scoring,
                                    trace=quiz.trace, recall=quiz.recall is not None,
-                                   recall_trigger=recall_trigger),
-            lambda grade: self._book(quiz, grade),
-            self._llm_failed,
+                                   recall_trigger=recall_trigger, focus=focus),
+            lambda grade: self._book(quiz, grade) if self.quiz is quiz else None,
+            lambda error: self._llm_failed(error) if self.quiz is quiz else None,
         )
 
     def _book(self, quiz: Quiz, grade: Grade | None = None) -> None:
         scoring = self.settings.scoring
+        focus = quiz.focus.current if quiz.focus else None
         show_card = (self.monitoring and grade is not None
                      and not quiz.silent_grading and self.ui.quiz_window_visible())
         result_title = ""
@@ -1095,6 +1205,7 @@ class App:
                 reward_cents=settled_cents,
                 reward_unit=self.settings.reward_unit,
                 status_label=status_label,
+                focus_summary=focus.summary if focus is not None else "",
             )
             if note_path is not None and result_message:
                 result_message += f"\n已记入日记：{note_path.name}"
@@ -1106,6 +1217,10 @@ class App:
         keep_running = not self.monitoring and quiz.silent_grading and self.ui.anchor_bar_visible()
         self._finish_quiz(keep_window=show_card, keep_running=keep_running)
         if show_card and result_title:
+            if quiz.recall is None and focus is not None:
+                self.ui.show_result(result_title, result_message, focus=quiz.focus, grade=grade,
+                                    focus_settings=self.settings.journal)
+                return
             self.ui.show_result(result_title, result_message)
 
     def _llm_failed(self, error: Exception) -> None:

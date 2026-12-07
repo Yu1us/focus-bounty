@@ -142,6 +142,10 @@ Both test runs write to an isolated `data/ledger.test.sqlite3` database using sy
 .\.venv\Scripts\python.exe main.py
 ```
 
+Press **Ctrl+Alt+W** or left-click the tray icon to open the quick panel. Repeat the same action or press `Esc` to close it. If the Obsidian journal is enabled, type a todo and press `Enter` to save it. Use `Alt+1` through `Alt+6` or `Ctrl+1` through `Ctrl+6` for the numbered actions. The number keys also work when focus is outside the todo field.
+
+Edit `panel.hotkey` in `config.json` and restart to change the global shortcut. Combine `Ctrl`, `Alt`, `Shift`, or `Win` with a key, such as `Ctrl+Alt+Space`. Set the value to `""` to disable the global shortcut.
+
 Right-click the system tray icon to **settle immediately**, **open today's journal**, **redeem rewards**, **add habit bonuses**, **log off-PC deductions**, **view stats**, or **handle pending settlements**.
 
 **Optional — Auto-start & exit seamlessly with ActivityWatch:**

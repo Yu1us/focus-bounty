@@ -150,7 +150,8 @@ class WindowController:
             return fg
         return self.find_window(context.app, context.title, context.browser)
 
-    def _activate(self, hwnd: int) -> bool:
+    def activate(self, hwnd: int) -> bool:
+        hwnd = self._ancestor(hwnd, GA_ROOT) or hwnd
         if not self._is_window(hwnd):
             return False
         if self._is_iconic(hwnd):
@@ -202,7 +203,7 @@ class WindowController:
             target = self.find_window(fallback_app, fallback_title, fallback_browser)
         switched = False
         if target is not None:
-            switched = self._activate(target.hwnd)
+            switched = self.activate(target.hwnd)
             log.info("切回工作窗口 | app=%s hwnd=%s ok=%s", target.app, target.hwnd, switched)
         else:
             log.info("未找到可切回的工作窗口 | fallback_app=%s", fallback_app)

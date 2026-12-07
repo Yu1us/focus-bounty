@@ -1,10 +1,12 @@
-from collections.abc import Iterator
+from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 import logging
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from threading import Lock
 
 from config import JournalSettings
 from ledger import amount_text
@@ -12,9 +14,60 @@ from llm_client import Grade, Question, summarize_trace
 
 
 log = logging.getLogger(__name__)
-HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-TODO_RE = re.compile(r"^[ \t]*[-*][ \t]+\[([ xX])\][ \t]+(.+?)\s*$")
-FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
+TODO_RE = re.compile(r"^(?:([ \t]+)[-*+]|[-*])[ \t]+\[([ xX-])\](?:[ \t]+([^\r\n]*))?(?=[\r\n]|$)")
+NECESSITY_RE = re.compile(r"^([ \t]+)[-*+][ \t]+必要性[：:][ \t]*([^\r\n]*)")
+FOCUS_PREFIX = re.compile(r"^(?:🎯(?:[ \t]+|$))+")
+FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+LIST_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+")
+WRITE_LOCK = Lock()
+
+
+@dataclass(frozen=True)
+class FocusStep:
+    text: str
+    done: bool
+    line_index: int
+
+
+@dataclass(frozen=True)
+class TodoItem:
+    title: str
+    status: str
+    focused: bool
+    line_index: int
+    body_end: int
+    necessity: str
+    necessity_index: int | None
+    steps: tuple[FocusStep, ...]
+
+    @property
+    def next_step(self) -> FocusStep | None:
+        return next((step for step in self.steps if not step.done), None)
+
+    @property
+    def anchor(self) -> str:
+        step = self.next_step
+        return step.text if step is not None else self.title
+
+    @property
+    def summary(self) -> str:
+        step = self.next_step
+        return f"{self.title} · 下一步：{step.text}" if step is not None else self.title
+
+
+@dataclass(frozen=True)
+class FocusState:
+    when: datetime
+    items: tuple[TodoItem, ...]
+
+    @property
+    def open_todos(self) -> tuple[TodoItem, ...]:
+        return tuple(item for item in self.items if item.status == " " and item.title)
+
+    @property
+    def current(self) -> TodoItem | None:
+        return next((item for item in self.items if item.focused and item.status == " " and item.title), None)
 
 
 def daily_note_path(settings: JournalSettings, when: datetime | None = None) -> Path | None:
@@ -38,22 +91,46 @@ def _format_answer_lines(label: str, text: str) -> list[str]:
     return result
 
 
-def _markdown_lines(lines: list[str]) -> Iterator[tuple[int, str]]:
+def _markdown_lines(lines: list[str]) -> tuple[list[tuple[int, str]], int, set[int]]:
     offset = 0
-    if lines and lines[0].strip().lstrip("\ufeff") == "---":
-        offset = next((index + 1 for index in range(1, len(lines)) if lines[index].strip() in {"---", "..."}), 0)
+    if lines and lines[0].lstrip("\ufeff").rstrip() == "---":
+        offset = next((index + 1 for index in range(1, len(lines)) if lines[index].rstrip() in {"---", "..."}), 0)
+    markdown: list[tuple[int, str]] = []
+    open_list_fences: set[int] = set()
     fence = ""
+    fence_base = list_indent = 0
+    list_at = 0
+    end = len(lines)
     for index in range(offset, len(lines)):
-        line = lines[index]
-        mark = FENCE_RE.match(line.rstrip("\r\n"))
+        line = lines[index].lstrip("\ufeff").rstrip("\r\n")
+        indent_text = line[:len(line) - len(line.lstrip(" \t"))]
+        indent = len(indent_text.expandtabs(4))
+        mark = FENCE_RE.match(line)
         if fence:
-            if mark and mark[1].startswith(fence) and not mark[2].strip():
-                fence = ""
+            if fence_base == 0 or indent >= fence_base or not line.strip():
+                if mark and indent <= fence_base + 3 and mark[2].startswith(fence) and not mark[3].strip():
+                    fence = ""
+                    end = len(lines)
+                continue
+            open_list_fences.add(list_at)
+            fence = ""
+        if line.strip() and indent < list_indent:
+            list_indent = 0
+        bullet = LIST_RE.match(line)
+        if bullet:
+            list_indent = len(bullet[0].expandtabs(4))
+            list_at = index
+        if mark and indent <= list_indent + 3:
+            fence, fence_base = mark[2], list_indent
+            if fence_base == 0:
+                end = index
+                markdown.append((index, line.lstrip()))
             continue
-        if mark:
-            fence = mark[1]
-            continue
-        yield index, line.lstrip("\ufeff")
+        if not (list_indent and HEADING_RE.match(line)):
+            markdown.append((index, line))
+    if fence and fence_base:
+        open_list_fences.add(list_at)
+    return markdown, end, open_list_fences
 
 
 def _section(lines: list[tuple[int, str]], heading: str, end: int) -> tuple[int, int] | None:
@@ -61,10 +138,10 @@ def _section(lines: list[tuple[int, str]], heading: str, end: int) -> tuple[int,
     start = None
     for index, line in lines:
         if start is None:
-            if line.strip() == heading:
+            if line.strip() == heading and not line.startswith("    ") and not line.lstrip(" ").startswith("\t"):
                 start = index
             continue
-        match = HEADING_RE.match(line.strip())
+        match = HEADING_RE.match(line)
         if match and len(match[1]) <= level:
             return start, index
     return (start, end) if start is not None else None
@@ -74,28 +151,30 @@ def _insert_under_section(existing: str, section_heading: str, entry: str, *, ta
     heading = section_heading.strip()
     newline = "\r\n" if "\r\n" in existing else "\n"
     lines = existing.splitlines(keepends=True)
-    markdown = list(_markdown_lines(lines))
-    section = _section(markdown, heading, len(lines))
+    markdown, end, _ = _markdown_lines(lines)
+    section = _section(markdown, heading, end)
     adjacent = False
-    insert_at = len(lines)
+    insert_at = end
     entry = f"{heading}\n\n{entry}" if section is None else entry
     if section is not None:
         start, insert_at = section
         if task:
             last_task = None
+            task_end = None
             for index, line in markdown:
                 if index <= start:
                     continue
-                if index >= insert_at or HEADING_RE.match(line.strip()):
-                    insert_at = index
+                if index >= insert_at or HEADING_RE.match(line):
+                    insert_at = min(index, insert_at)
                     break
-                if TODO_RE.match(line):
+                match = TODO_RE.match(line)
+                if match and not match[1]:
                     last_task = index
+                    task_end = None
+                elif last_task is not None and task_end is None and line.strip() and not line.startswith((" ", "\t")):
+                    task_end = index
             if last_task is not None:
-                next_heading = insert_at
-                insert_at = last_task + 1
-                while insert_at < next_heading and (not lines[insert_at].strip() or lines[insert_at].startswith((" ", "\t"))):
-                    insert_at += 1
+                insert_at = _todo_end(lines, last_task, task_end if task_end is not None else insert_at)
                 adjacent = True
         while insert_at > start + 1 and not lines[insert_at - 1].strip():
             insert_at -= 1
@@ -105,58 +184,274 @@ def _insert_under_section(existing: str, section_heading: str, entry: str, *, ta
     if before and not adjacent and lines[insert_at - 1].strip():
         prefix += newline
     suffix = newline if after and lines[insert_at].strip() and not adjacent else ""
-    return before + prefix + entry.replace("\n", newline) + newline + suffix + after
+    bom = "\ufeff" if not before and after.startswith("\ufeff") else ""
+    return bom + before + prefix + entry.replace("\n", newline) + newline + suffix + after[len(bom):]
 
 
-def _append(note_path: Path, heading: str, entry: str, *, task: bool = False) -> Path | None:
-    temporary = None
+def _read_note(path: Path) -> bytes | None:
     try:
-        target = note_path.resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        existing = target.read_bytes().decode("utf-8") if target.exists() else ""
-        updated = _insert_under_section(existing, heading, entry, task=task)
-        with NamedTemporaryFile("w", encoding="utf-8", newline="", dir=target.parent, delete=False) as file:
-            temporary = Path(file.name)
-            file.write(updated)
-        temporary.replace(target)
-    except (OSError, UnicodeError) as exc:
-        log.warning("写入每日笔记失败 | %s", exc)
+        return path.read_bytes()
+    except FileNotFoundError:
         return None
-    finally:
-        if temporary is not None:
-            with suppress(OSError):
-                temporary.unlink(missing_ok=True)
+
+
+def _write(note_path: Path, edit: Callable[[str], str | None], *, create: bool = False) -> Path | None:
+    with WRITE_LOCK:
+        temporary = None
+        try:
+            target = note_path.resolve()
+            original = _read_note(target)
+            if original is None and not create:
+                return None
+            existing = (original or b"").decode("utf-8")
+            updated = edit(existing)
+            if updated is None:
+                return None
+            if updated == existing:
+                return note_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile("w", encoding="utf-8", newline="", dir=target.parent, delete=False) as file:
+                temporary = Path(file.name)
+                file.write(updated)
+            if _read_note(target) != original:
+                log.warning("每日笔记在写入期间已被修改 | %s", note_path)
+                return None
+            temporary.replace(target)
+        except (OSError, UnicodeError) as exc:
+            log.warning("写入每日笔记失败 | %s", exc)
+            return None
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
     log.info("已写入每日笔记 | %s", note_path)
     return note_path
 
 
-def read_open_todos(settings: JournalSettings, when: datetime | None = None, *, limit: int = 6) -> list[str]:
-    path = daily_note_path(settings, when)
-    if path is None or limit <= 0:
-        return []
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return []
-    markdown = list(_markdown_lines(lines))
-    section = _section(markdown, settings.todo_heading.strip(), len(lines))
+def _append(note_path: Path, settings: JournalSettings, now: datetime, entry: str) -> Path | None:
+    def edit(existing: str) -> str:
+        lines = existing.splitlines(keepends=True)
+        state = FocusState(now, _todo_items(lines, settings.todo_heading))
+        current = state.current
+        _mark_focus(lines, state.items, current.line_index if current is not None else None)
+        return _insert_under_section("".join(lines), settings.section_heading, entry)
+
+    return _write(note_path, edit, create=True)
+
+
+def _todo_end(lines: list[str], index: int, end: int) -> int:
+    offset = index + 1
+    while offset < end and (not lines[offset].strip() or lines[offset].startswith((" ", "\t"))):
+        offset += 1
+    while offset > index + 1 and not lines[offset - 1].strip():
+        offset -= 1
+    return offset
+
+
+def _todo_items(lines: list[str], heading: str) -> tuple[TodoItem, ...]:
+    markdown, last, open_list_fences = _markdown_lines(lines)
+    section = _section(markdown, heading.strip(), last)
     if section is None:
-        return []
+        return ()
     start, end = section
-    todos = []
-    for index, line in markdown:
-        match = TODO_RE.match(line) if start < index < end else None
-        if match and match[1] == " " and match[2].strip():
-            todos.append(match[2].strip())
-            if len(todos) == limit:
+    rows = [(index, line) for index, line in markdown if start < index < end and line.strip()]
+    items = []
+    for position, (index, line) in enumerate(rows):
+        match = TODO_RE.match(line)
+        if not match or match[1]:
+            continue
+        raw = match[3] or ""
+        prefix = FOCUS_PREFIX.match(raw)
+        title = raw[prefix.end():].strip() if prefix else raw.strip()
+        necessity = ""
+        necessity_index = None
+        steps = []
+        boundary = end
+        for offset in range(position + 1, len(rows)):
+            child_index, child = rows[offset]
+            if not child.startswith((" ", "\t")) or HEADING_RE.match(child):
+                boundary = child_index
                 break
-    return todos
+            step = TODO_RE.match(child)
+            if step and step[2] != "-" and step[3] and step[3].strip():
+                steps.append(FocusStep(step[3].strip(), step[2] != " ", child_index))
+            detail = NECESSITY_RE.match(child)
+            if detail and necessity_index is None:
+                necessity, necessity_index = detail[2].strip(), child_index
+        # Insert before the children of a malformed fence so its code stays with its original list item.
+        body_end = index + 1 if index in open_list_fences else _todo_end(lines, index, boundary)
+        items.append(TodoItem(title, match[2], bool(prefix), index, body_end,
+                              necessity, necessity_index, tuple(steps)))
+    return tuple(items)
 
 
-def append_todo(settings: JournalSettings, text: str, when: datetime | None = None) -> Path | None:
-    path = daily_note_path(settings, when)
-    clean = " ".join(text.split())
-    return _append(path, settings.todo_heading, f"- [ ] {clean}", task=True) if path is not None and clean else None
+def read_focus_state(settings: JournalSettings, when: datetime | None = None) -> FocusState:
+    now = when or datetime.now()
+    path = daily_note_path(settings, now)
+    try:
+        original = path.read_bytes() if path is not None else b""
+        return FocusState(now, _todo_items(original.decode("utf-8").splitlines(keepends=True), settings.todo_heading))
+    except (OSError, UnicodeError):
+        return FocusState(now, ())
+
+
+def read_open_todos(settings: JournalSettings, when: datetime | None = None, *, limit: int = 6) -> list[str]:
+    return [item.title for item in read_focus_state(settings, when).open_todos[:limit]] if limit > 0 else []
+
+
+def _mark_focus(lines: list[str], items: tuple[TodoItem, ...], target: int | None) -> None:
+    for item in items:
+        if not item.focused and item.line_index != target:
+            continue
+        index = item.line_index
+        original = lines[index]
+        line = original.lstrip("\ufeff")
+        match = TODO_RE.match(line)
+        start, end = match.span(3)
+        marker = "🎯 " if index == target else ""
+        bom = original[:len(original) - len(line)]
+        lines[index] = bom + line[:start] + marker + FOCUS_PREFIX.sub("", match[3]) + line[end:]
+
+
+def set_focus(settings: JournalSettings, line_index: int, when: datetime | None = None, *,
+              expected: TodoItem | None = None) -> Path | None:
+    now = when or datetime.now()
+    path = daily_note_path(settings, now)
+    if path is None:
+        return None
+
+    def edit(existing: str) -> str | None:
+        lines = existing.splitlines(keepends=True)
+        state = FocusState(now, _todo_items(lines, settings.todo_heading))
+        target = next((item for item in state.open_todos if item.line_index == line_index), None)
+        if target is None or (expected is not None and target != expected):
+            return None
+        _mark_focus(lines, state.items, line_index)
+        return "".join(lines)
+
+    return _write(path, edit)
+
+
+def append_todo(settings: JournalSettings, text: str, when: datetime | None = None, *,
+                set_as_focus: bool = False) -> Path | None:
+    now = when or datetime.now()
+    path = daily_note_path(settings, now)
+    clean = FOCUS_PREFIX.sub("", " ".join(text.split()))
+    if path is None or not clean:
+        return None
+
+    def edit(existing: str) -> str:
+        lines = existing.splitlines(keepends=True)
+        state = FocusState(now, _todo_items(lines, settings.todo_heading))
+        current = state.current
+        _mark_focus(lines, state.items, current.line_index if current is not None and not set_as_focus else None)
+        marker = "🎯 " if set_as_focus else ""
+        return _insert_under_section("".join(lines), settings.todo_heading, f"- [ ] {marker}{clean}", task=True)
+
+    return _write(path, edit, create=True)
+
+
+def _edit_focus(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
+                edit: Callable[[list[str], TodoItem], bool], *, clear: bool = False) -> Path | None:
+    now = when or datetime.now()
+    path = daily_note_path(settings, now)
+    if path is None:
+        return None
+
+    def update(existing: str) -> str | None:
+        lines = existing.splitlines(keepends=True)
+        state = FocusState(now, _todo_items(lines, settings.todo_heading))
+        current = state.current
+        if current is None or (expected is not None and current != expected):
+            return None
+        _mark_focus(lines, state.items, None if clear else current.line_index)
+        return "".join(lines) if edit(lines, current) else None
+
+    return _write(path, update)
+
+
+def _set_status(lines: list[str], index: int, status: str) -> None:
+    line = lines[index]
+    visible = line.lstrip("\ufeff")
+    start = TODO_RE.match(visible).start(2) + len(line) - len(visible)
+    lines[index] = line[:start] + status + line[start + 1:]
+
+
+def toggle_focus_step(settings: JournalSettings, step_index: int, when: datetime | None = None, *,
+                      expected: TodoItem | None = None) -> Path | None:
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        if not 0 <= step_index < len(current.steps):
+            return False
+        step = current.steps[step_index]
+        _set_status(lines, step.line_index, " " if step.done else "x")
+        return True
+
+    return _edit_focus(settings, when, expected, edit)
+
+
+def _resolve_focus(settings: JournalSettings, when: datetime | None, expected: TodoItem | None,
+                   status: str) -> Path | None:
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        _set_status(lines, current.line_index, status)
+        return True
+
+    return _edit_focus(settings, when, expected, edit, clear=True)
+
+
+def complete_focus(settings: JournalSettings, when: datetime | None = None, *,
+                   expected: TodoItem | None = None) -> Path | None:
+    return _resolve_focus(settings, when, expected, "x")
+
+
+def defer_focus(settings: JournalSettings, when: datetime | None = None, *,
+                expected: TodoItem | None = None) -> Path | None:
+    return _resolve_focus(settings, when, expected, " ")
+
+
+def drop_focus(settings: JournalSettings, when: datetime | None = None, *,
+               expected: TodoItem | None = None) -> Path | None:
+    return _resolve_focus(settings, when, expected, "-")
+
+
+def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reason: str, steps: list[str] | tuple[str, ...],
+                         when: datetime | None = None, expected: TodoItem | None = None) -> Path | None:
+    detail = " ".join(f"{verdict_label} — {reason}".split())
+
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        index = current.line_index
+        parent = lines[index]
+        newline = "\r\n" if parent.endswith("\r\n") or (not parent.endswith("\n") and any(
+            line.endswith("\r\n") for line in lines
+        )) else "\n"
+        indent = "  "
+        if current.necessity_index is not None:
+            detail_index = current.necessity_index
+            original = lines[detail_index]
+            match = NECESSITY_RE.match(original)
+            indent = match[1]
+            content_end = match.start(2) + len(match[2].rstrip(" \t"))
+            lines[detail_index] = original[:match.start(2)] + detail + original[content_end:]
+        if current.steps:
+            indent = TODO_RE.match(lines[current.steps[0].line_index])[1]
+        known = {" ".join(step.text.split()).casefold() for step in current.steps}
+        additions = []
+        for step in steps:
+            clean = " ".join(step.split())
+            if clean and clean.casefold() not in known:
+                known.add(clean.casefold())
+                additions.append(f"{indent}- [ ] {clean}{newline}")
+        if additions:
+            end = current.body_end
+            if not lines[end - 1].endswith(("\r", "\n")):
+                lines[end - 1] += newline
+            lines[end:end] = additions
+        if current.necessity_index is None:
+            if not lines[index].endswith(("\r", "\n")):
+                lines[index] += newline
+            lines.insert(index + 1, f"{indent}- 必要性：{detail}{newline}")
+        return True
+
+    return _edit_focus(settings, when, expected, edit)
 
 
 def _topic_summary(trace: list[dict[str, str | float]]) -> tuple[str, str]:
@@ -188,7 +483,7 @@ def append_browse_note(settings: JournalSettings, *, action: str, trace: list[di
             lines.append(f"- **{label}**：{' '.join(text.split())}")
     if answer.strip():
         lines.extend(_format_answer_lines("答", answer))
-    return _append(path, settings.section_heading, "\n".join(lines))
+    return _append(path, settings, now, "\n".join(lines))
 
 
 def append_entry(
@@ -205,6 +500,7 @@ def append_entry(
     reward_cents: int | None = None,
     reward_unit: str = "",
     status_label: str = "",
+    focus_summary: str = "",
 ) -> Path | None:
     if not settings.enabled or settings.directory is None:
         return None
@@ -229,6 +525,8 @@ def append_entry(
     entry_lines = [f"{'#' * heading_level} {time_span} · {kind}{duration_part}{app_part}"]
     if topics_text:
         entry_lines.append(f"- **主题**：{topics_text}")
+    if focus_summary.strip():
+        entry_lines.append(f"- **聚焦目标**：{' '.join(focus_summary.split())}")
 
     multi = len(questions) > 1
     for idx, (question, answer) in enumerate(zip(questions, answers), start=1):
@@ -248,4 +546,4 @@ def append_entry(
         comment = f" — {grade.comment}" if grade.comment else ""
         entry_lines.append(f"- **验收**：{' · '.join(meta_parts)}{comment}")
 
-    return _append(note_path, settings.section_heading, "\n".join(entry_lines))
+    return _append(note_path, settings, now, "\n".join(entry_lines))
