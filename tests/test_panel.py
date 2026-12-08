@@ -1,7 +1,7 @@
 from contextlib import closing
 from ctypes import WinDLL, byref, c_void_p, wintypes as w
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import gc
 import json
@@ -22,7 +22,7 @@ from aw_tracker import Context, Event, Snapshot, Span, classify
 from config import JournalSettings, PanelSettings, ROOT, load_config, parse_hotkey
 from focus import build_block
 from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyListener
-from journal import daily_note_path, read_focus_state, read_open_todos
+from journal import append_todo, daily_note_path, read_focus_state, read_open_todos
 from ledger import Ledger
 from llm_client import FocusAnalysis, Grade, LLMError
 from main import App, Quiz, Recall
@@ -175,7 +175,7 @@ class PanelTests(unittest.TestCase):
     def run_action(self):
         self.app.actions.get(timeout=2)()
 
-    def run_dialog(self, action, inspect, *, parent=None):
+    def run_dialog(self, action, inspect, *, parent=None, closes_panel=False):
         root = self.ui.root
         panel = self.ui._panel_window if parent is not None else None
         errors = []
@@ -220,7 +220,7 @@ class PanelTests(unittest.TestCase):
             raise errors[0]
         self.assertFalse(self.ui.modal)
         self.assertIsNone(root.grab_current())
-        self.assertIs(self.ui._panel_window, panel)
+        self.assertIs(self.ui._panel_window, None if closes_panel else panel)
         return result
 
     def test_info_shows_title_and_content_and_closes(self):
@@ -1486,6 +1486,291 @@ class PanelTests(unittest.TestCase):
         window = self.ui._browse_window
         self.widget(tk.Button, "收尾 / 切回工作", window=window).invoke()
         self.assertEqual(results[-1], ("finish", 10, ""))
+
+    def test_panel_records_goal_pills_budget_and_concern(self):
+        settings = self.app.settings.journal
+        self.open_panel()
+        with patch.object(self.app, "_open_file") as opened:
+            self.widget(tk.Button, "创建长期关切").invoke()
+            self.run_action()
+        opened.assert_called_once_with(settings.concerns_file)
+        settings.concerns_file.write_text("# 长期关切\n- **毕业论文**：准备基础实验\n", encoding="utf-8")
+        window = self.open_panel()
+        self.widget(tk.Button, "紧急").invoke()
+        self.widget(tk.Button, "紧急").invoke()
+        self.widget(tk.Button, "长远").invoke()
+        self.widget(tk.Button, "45m").invoke()
+        picker = next(w for w in self.widgets(window) if isinstance(w, ttk.Combobox))
+        picker.current(1)
+        picker.event_generate("<<ComboboxSelected>>")
+        entry = self.widget(ttk.Entry)
+        entry.insert(0, "完成实验脚本")
+        entry.focus_force()
+        entry.event_generate("<Return>")
+        self.assertIsNone(self.ui._panel_window)
+        saved = read_focus_state(settings).open_todos[0]
+        self.assertEqual((saved.title, saved.quadrant, saved.budget_minutes, saved.concern),
+                         ("完成实验脚本", "long_term", 45, "毕业论文"))
+
+    def test_exploration_excludes_white_list_poll_and_prompts_again_after_dismissal(self):
+        start = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        clock = self.enterContext(patch("main.time", return_value=start))
+        settings = self.app.settings.journal
+        append_todo(settings, "论文回归 #长远 @45m ^毕业论文", set_as_focus=True)
+        self.ledger.advance_anchor(self.app.checkpoint, start - 300)
+        self.app.checkpoint = self.ledger.checkpoint()
+        work = Context("Code.exe", "实验脚本", "work")
+        self.open_panel()
+        self.widget(tk.Button, "探索").invoke()
+        self.widget(tk.Label, "🎯 论文回归")
+        self.assertTrue(self.widget(tk.Button, "10m").winfo_ismapped())
+        self.widget(ttk.Entry).insert(0, "看看工具额度")
+        self.widget(tk.Button, "开始限时探索").invoke()
+        self.assertTrue(self.app.capture_paused.is_set())
+        self.assertEqual(read_focus_state(settings).current.title, "论文回归")
+        self.widget(tk.Label, "剩 10:00", window=self.ui._gap_window)
+        self.open_panel()
+        self.widget(tk.Label, "限时探索：看看工具额度")
+        self.ui.close_panel()
+
+        now = start + 120
+        clock.return_value = now
+        snapshot = Snapshot(now, [Span(start - 300, now, work)], work, True, True, True,
+                            ("distraction", start + 5))
+        with patch.object(self.app, "capture") as capture, patch.object(self.app.tracker, "poll", return_value=snapshot):
+            self.app._poll()
+            self.run_action()
+            capture.capture.assert_not_called()
+        self.assertEqual(self.app.latest.work, [Span(start - 300, start, work)])
+        self.assertIsNone(self.app.quiz)
+
+        clock.return_value = start + 600
+        self.app._observe_exploration(start + 600)
+        window = self.ui._timebox_window
+        self.widget(tk.Label, "原定 10 分钟 · 超时续期 0 次", window=window)
+        self.widget(ttk.Entry, window=window).insert(0, "对照找到了一处兼容差异")
+        self.widget(tk.Button, "再续 5 分钟", window=window).invoke()
+        self.run_action()
+        self.assertEqual((self.ledger.checkpoint().explore_until, self.ledger.checkpoint().explore_overruns),
+                         (start + 900, 1))
+        clock.return_value = start + 900
+        self.app._observe_exploration(start + 900)
+        self.ui.root.update()
+        self.ui._timebox_window.event_generate("<Escape>")
+        self.run_action()
+        self.assertIsNone(self.ui._timebox_window)
+        self.widget(tk.Label, "限时探索已超时", window=self.ui._gap_window)
+        self.app._observe_exploration(start + 1079)
+        self.assertIsNone(self.ui._timebox_window)
+        clock.return_value = start + 1080
+        self.app._observe_exploration(start + 1080)
+        with patch.object(self.app.windows, "return_to_work") as restore_window:
+            self.widget(tk.Button, "收尾并切回主线", window=self.ui._timebox_window).invoke()
+            self.run_action()
+        restore_window.assert_called_once()
+        self.assertEqual(self.ledger.explore_intervals(start - 1), [(start, start + 1080)])
+        self.assertEqual(self.ledger.balance(), 0)
+        self.assertIn("对照找到了一处兼容差异", daily_note_path(settings).read_text(encoding="utf-8"))
+        self.assertFalse(self.app.capture_paused.is_set())
+        end = start + 1140
+        clock.return_value = end
+        self.app._observe(replace(snapshot, now=end, work=[Span(start - 300, end, work)], recall=None))
+        self.assertEqual(self.app.latest.work, [Span(start - 300, start, work), Span(start + 1080, end, work)])
+        flow = self.ledger.time_flow_data(start - 300, end)
+        self.assertEqual((flow["quadrants"]["explore"], flow["explore_overruns"]), (1080, 1))
+
+    def test_chore_budget_uses_cumulative_work_and_switches_after_settlement(self):
+        start = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        clock = self.enterContext(patch("main.time", return_value=start + 60))
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        text = "## 今日待办\n- [ ] 🎯 提交报销单 #杂务 @15m\n- [ ] 回归实验 #长远\n"
+        note.write_text(text, encoding="utf-8")
+        self.ledger.advance_anchor(self.app.checkpoint, start)
+        self.app.checkpoint = self.ledger.checkpoint()
+        self.ledger.record_focus_segment("work", start - 840, start, title="提交报销单", quadrant="chore")
+        work = Context("Code.exe", "报销", "work")
+
+        def observe(minutes):
+            now = start + minutes * 60
+            clock.return_value = now
+            self.app._observe(Snapshot(now, [Span(start, now, work)], work, True, False, True, None))
+
+        observe(1)
+        window = self.ui._timebox_window
+        self.widget(tk.Label, "已投入 15 / 15 分钟", window=window)
+        self.widget(tk.Button, "延长 15 分钟", window=window).invoke()
+        self.run_action()
+        observe(15)
+        self.assertIsNone(self.ui._timebox_window)
+        observe(16)
+        self.widget(tk.Label, "已投入 30 / 30 分钟", window=self.ui._timebox_window)
+        self.widget(tk.Button, "本次不再提醒", window=self.ui._timebox_window).invoke()
+        self.run_action()
+        observe(17)
+        self.assertIsNone(self.ui._timebox_window)
+        note.write_text(text.replace("@15m", "@16m"), encoding="utf-8")
+        observe(18)
+        self.app.polling = True
+        self.widget(tk.Button, "立即结算并切换焦点", window=self.ui._timebox_window).invoke()
+        self.run_action()
+        observe(18)
+        self.run_action()
+        self.app._answered(self.app.quiz, None)
+        self.run_dialog(self.run_action, lambda modal: self.widget(tk.Button, "回归实验", window=modal).invoke())
+        self.assertEqual(read_focus_state(settings).current.title, "回归实验")
+        self.assertEqual(self.ledger.goal_spent_seconds("提交报销单", start - 840), 1920)
+        self.assertFalse(self.app._is_paused())
+
+    def test_long_term_and_urgent_show_soft_over_budget_progress(self):
+        start = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.enterContext(patch("main.time", return_value=start + 120))
+        self.ledger.advance_anchor(self.app.checkpoint, start)
+        self.app.checkpoint = self.ledger.checkpoint()
+        note = daily_note_path(self.app.settings.journal)
+        work = Context("Code.exe", "实验", "work")
+        snapshot = Snapshot(start + 120, [Span(start, start + 120, work)], work, True, False, True, None)
+        for label in ("长远", "紧急"):
+            with self.subTest(label=label):
+                note.write_text(f"## 今日待办\n- [ ] 🎯 实验 #{label} @1m ^毕业论文\n  - [ ] 等设备 #等待\n",
+                                encoding="utf-8")
+                self.app._observe(snapshot)
+                self.assertIsNone(self.ui._timebox_window)
+                self.open_panel()
+                progress = self.widget(tk.Label, f"{label} · 毕业论文 · 2/1m")
+                self.assertEqual(progress.cget("fg"), "#78602d")
+                self.widget(tk.Label, "已投入 2 / 1 分钟", window=self.ui._gap_window)
+                self.ui.close_panel()
+
+    def test_switching_focus_preserves_each_goals_time_in_one_block(self):
+        start = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        clock = self.enterContext(patch("main.time", return_value=start + 120))
+        note = daily_note_path(self.app.settings.journal)
+        self.ledger.advance_anchor(self.app.checkpoint, start)
+        self.app.checkpoint = self.ledger.checkpoint()
+        source = "## 今日待办\n- [ ] 🎯 论文实验 #长远 @45m ^毕业论文\n- [ ] 修复回归 #紧急 @30m\n"
+        note.write_text(source, encoding="utf-8")
+        work = Context("Code.exe", "任务", "work")
+        snapshot = Snapshot(start + 120, [Span(start, start + 120, work)], work, True, False, True, None)
+        self.app._observe(snapshot)
+        note.write_text(source.replace("🎯 论文实验", "论文实验").replace("] 修复回归", "] 🎯 修复回归"), encoding="utf-8")
+        self.app._sync_gap_anchor()
+        clock.return_value = start + 180
+        self.app._observe(replace(snapshot, now=start + 180, work=[Span(start, start + 180, work)]))
+        self.open_panel()
+        self.widget(tk.Label, "紧急 · 1/30m")
+        self.ui.close_panel()
+        self.app._start_block(build_block(self.app.latest.work), "manual")
+        self.run_action()
+        self.app._book(self.app.quiz, Grade(90, "两项工作均有进展", "passed"))
+        flow = self.ledger.time_flow_data(start, start + 180)
+        self.assertEqual((flow["quadrants"]["long_term"], flow["quadrants"]["urgent"]), (120, 60))
+        self.assertEqual(flow["concerns"], {"毕业论文": 120})
+
+    def test_focus_analysis_converts_to_exploration_with_edited_budget(self):
+        settings = self.app.settings.journal
+        append_todo(settings, "看看 gpt pro 用不完", set_as_focus=True)
+        window = self.open_panel()
+        self.widget(tk.Button, "理一下").invoke()
+
+        def convert(modal):
+            budget = self.widget(tk.Spinbox, window=modal)
+            self.assertEqual(budget.get(), "10")
+            budget.delete(0, "end")
+            budget.insert(0, "15")
+            self.widget(tk.Button, "转为限时探索", window=modal).invoke()
+
+        self.run_dialog(self.run_action, convert, parent=window, closes_panel=True)
+        self.assertIsNone(self.ui._panel_window)
+        self.assertIsNone(read_focus_state(settings).current)
+        task = read_focus_state(settings).open_todos[0]
+        self.assertEqual((task.quadrant, task.budget_minutes), ("explore", 15))
+        self.assertEqual((self.ledger.checkpoint().explore_title, self.ledger.checkpoint().explore_budget_minutes),
+                         ("看看 gpt pro 用不完", 15))
+
+    def test_pseudo_work_result_appeal_updates_card_and_note(self):
+        end = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        self.enterContext(patch("main.time", return_value=end))
+        settings = self.app.settings.journal
+        note = daily_note_path(settings)
+        append_todo(settings, "跑消融 #长远 @3m ^毕业论文", set_as_focus=True)
+        settings.concerns_file.write_text("- 毕业论文：跑消融实验\n", encoding="utf-8")
+
+        def grade(_questions, _answers, _scoring, *, focus, **_kwargs):
+            self.assertEqual(focus["concerns"], [{"name": "毕业论文", "detail": "跑消融实验"}])
+            self.assertEqual((focus["quadrant"], focus["budget_minutes"], focus["spent_minutes"]), ("long_term", 3, 4))
+            return Grade(92, "记录了正在讨论的内容", "passed", "drifted",
+                         pseudo_work=True, pseudo_work_reason="大部分时间在想怎么用完工具额度")
+
+        self.app.llm.grade = grade
+        block = build_block([Span(end - 240, end, Context("Code.exe", "工具讨论", "work"))])
+        self.app._start_block(block, "focus")
+        record_id = self.app.quiz.record_id
+        self.run_action()
+        window = self.ui._quiz_window
+        self.widget(tk.Label, "已投入 4 / 3 分钟", window=window)
+        self.widget(tk.Text, window=window).insert("1.0", "说了工具额度的用法")
+        self.widget(tk.Button, "提交答案", window=window).invoke()
+        self.run_action()
+        self.run_action()
+        self.assertEqual(self.ledger.balance(), 0)
+        self.widget(tk.Label, "大部分时间在想怎么用完工具额度", window=window)
+        self.widget(tk.Label, "原评阅可入账 4.00 分钟", window=window)
+        self.widget(tk.Button, "误判了，按正常工时入账", window=window).invoke()
+        self.widget(tk.Label, "已恢复 4.00 分钟", window=window)
+        self.assertEqual(window.title(), "工作区块已入账")
+        self.assertGreater(self.ledger.balance(), 0)
+        self.app._restore_pseudo_work(record_id, end - 240, end)
+        text = note.read_text(encoding="utf-8")
+        self.assertEqual(text.count(f"伪工作更正 #{record_id}"), 1)
+        self.assertIn("- **目标归属**：长远 · 毕业论文", text)
+        self.assertIn("- 长远 4.0 分钟（100%）", text)
+        self.assertIn("- 隐性伪工作 0.0 分钟", text)
+
+    def test_exploration_wrap_up_and_rollover_update_one_summary_per_logical_day(self):
+        day = datetime.now().replace(hour=4, minute=0, second=0, microsecond=0)
+        start = day.timestamp() - 1200
+        clock = self.enterContext(patch("main.time", return_value=start))
+        settings = self.app.settings.journal
+        previous = day - timedelta(days=1)
+        note = daily_note_path(settings, previous)
+        note.write_text("## 时间流向\n\n旧内容\n\n## 私人备注\n原文\n", encoding="utf-8")
+        self.ledger.advance_anchor(self.app.checkpoint, start)
+        self.app.checkpoint = self.ledger.checkpoint()
+        self.assertTrue(self.app._start_exploration("夜间短试", 10))
+        clock.return_value = start + 600
+        self.app._observe_exploration(start + 600)
+        window = self.ui._timebox_window
+        self.app.polling = True
+        self.widget(tk.Button, "结束并今日收工", window=window).invoke()
+        self.run_action()
+        self.app._observe(Snapshot(start + 600, [], None, True, False, True, None))
+        self.assertTrue(self.app._is_paused())
+        first = note.read_bytes()
+        self.app._enter_wrap_up(notify=False)
+        self.assertEqual(note.read_bytes(), first)
+        text = note.read_text(encoding="utf-8")
+        self.assertEqual(text.count("## 时间流向"), 1)
+        self.assertIn("- 探索 10.0 分钟（100%）", text)
+        self.assertIn("## 私人备注\n原文", text)
+        self.assertNotIn("旧内容", text)
+
+        clock.return_value = day.timestamp() + 60
+        self.app._resume_tracking(automatic=True)
+        self.ledger.advance_anchor(self.app.checkpoint, start + 650)
+        self.app.checkpoint = self.ledger.checkpoint()
+        work = Context("Code.exe", "收尾", "work")
+        after = Snapshot(day.timestamp() + 60, [Span(start + 650, day.timestamp(), work)], work, True, False, True, None)
+        self.app._observe(after)
+        self.assertEqual(self.app.checkpoint.anchor, day.timestamp())
+        updated = note.read_bytes()
+        text = note.read_text(encoding="utf-8")
+        self.assertEqual(text.count("## 时间流向"), 1)
+        self.assertIn("- 探索 10.0 分钟", text)
+        self.assertIn("- 未分类 9.2 分钟", text)
+        self.assertIn("## 私人备注\n原文", text)
+        self.app._observe(replace(after, work=[]))
+        self.assertEqual(note.read_bytes(), updated)
 
 
 if __name__ == "__main__":

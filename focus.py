@@ -1,9 +1,50 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time as wall_time, timedelta
+from decimal import Decimal
+import re
 
 from aw_tracker import Span
 from config import Triggers
+
+
+QUADRANT_LABELS = {"long_term": "长远", "urgent": "紧急", "chore": "杂务", "explore": "探索"}
+BUDGET_TOKEN = r"(?:[0-9]+(?:\.[0-9]+)?[hH]|[0-9]+(?:[mM]|分钟|分))"
+BUDGET_LIMIT = 2**63 - 1
+
+
+def parse_budget(text: str) -> int | None:
+    match = re.fullmatch(r"([0-9]+)(?:\.([0-9]+))?([hH]|[mM]|分钟|分)?", text.strip().removeprefix("@"))
+    if match is None:
+        return None
+    whole = match[1].lstrip("0") or "0"
+    fraction = (match[2] or "").rstrip("0")
+    hours = match[3] in ("h", "H")
+    if len(whole) > 19 or len(fraction) > 2 or (match[2] and not hours):
+        return None
+    value = Decimal(f"{whole}.{fraction}")
+    if hours:
+        value *= 60
+    return int(value) if 0 < value <= BUDGET_LIMIT and value == value.to_integral_value() else None
+
+
+@dataclass(frozen=True)
+class Goal:
+    title: str = ""
+    quadrant: str = ""
+    concern: str = ""
+    budget_minutes: int | None = None
+
+    def description(self, spent_minutes: float = 0, *, compact: bool = False) -> str:
+        parts = [QUADRANT_LABELS.get(self.quadrant, ""), self.concern]
+        if self.budget_minutes is not None:
+            spent = int(spent_minutes)
+            budget = self.budget_minutes
+            parts.append(f"{spent}/{budget}m" if compact else f"已投入 {spent} / {budget} 分钟")
+        return " · ".join(part for part in parts if part)
+
+
+GoalSpan = tuple[float, float, Goal]
 
 
 def logical_day(timestamp: float, day_start_hour: int) -> date:
@@ -12,6 +53,35 @@ def logical_day(timestamp: float, day_start_hour: int) -> date:
 
 def logical_day_start(day: date, day_start_hour: int) -> float:
     return datetime.combine(day, wall_time(hour=day_start_hour)).timestamp()
+
+
+def subtract_intervals(spans: list[Span], excluded: list[tuple[float, float]]) -> list[Span]:
+    cuts: list[tuple[float, float]] = []
+    for start, end in sorted(excluded):
+        if end <= start:
+            continue
+        if cuts and start <= cuts[-1][1]:
+            cuts[-1] = cuts[-1][0], max(cuts[-1][1], end)
+            continue
+        cuts.append((start, end))
+    if not cuts:
+        return spans
+    result = []
+    for span in spans:
+        cursor = span.start
+        for start, end in cuts:
+            if end <= cursor:
+                continue
+            if start >= span.end:
+                break
+            if start > cursor:
+                result.append(replace(span, start=cursor, end=start))
+            cursor = max(cursor, end)
+            if cursor >= span.end:
+                break
+        if cursor < span.end:
+            result.append(replace(span, start=cursor))
+    return result
 
 
 def split_by_day(work: list[Span], cutoff: float,
@@ -47,6 +117,7 @@ class Block:
     raw_seconds: float
     main_app: str
     trace: list[dict[str, str | float]]
+    intervals: tuple[tuple[float, float], ...] = ()
 
 
 def build_block(work: list[Span], limit: float = float("inf")) -> Block | None:
@@ -56,6 +127,7 @@ def build_block(work: list[Span], limit: float = float("inf")) -> Block | None:
     end = work[0].start
     apps: Counter[str] = Counter()
     trace: list[dict[str, str | float]] = []
+    intervals: list[tuple[float, float]] = []
     for span in work:
         duration = min(span.end - span.start, limit - total)
         if duration <= 0:
@@ -71,9 +143,13 @@ def build_block(work: list[Span], limit: float = float("inf")) -> Block | None:
             trace.append(entry)
         total += duration
         end = span.start + duration
+        if intervals and span.start == intervals[-1][1]:
+            intervals[-1] = intervals[-1][0], end
+        elif end > span.start:
+            intervals.append((span.start, end))
     for row in trace[-40:]:
         row["seconds"] = round(float(row["seconds"]), 1)
-    return Block(work[0].start, end, total, apps.most_common(1)[0][0], trace[-40:])
+    return Block(work[0].start, end, total, apps.most_common(1)[0][0], trace[-40:], tuple(intervals))
 
 
 @dataclass(frozen=True)

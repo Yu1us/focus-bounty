@@ -3,7 +3,7 @@ from collections import deque
 from collections.abc import Callable
 from ctypes import WinDLL, get_last_error, wintypes
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import blake2s
 import logging
@@ -16,30 +16,36 @@ import re
 import signal
 import sqlite3
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, time
 import tkinter as tk
 from typing import TypeVar
 
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import DEFAULT_CONFIG, Settings, load_config
-from focus import (Block, LongAwaySplit, build_block, find_long_away_split, logical_day, logical_day_start,
-                   recall_penalty, split_by_day)
+from focus import (Block, Goal, GoalSpan, LongAwaySplit, build_block, find_long_away_split, logical_day, logical_day_start,
+                   recall_penalty, split_by_day, subtract_intervals)
 from hotkey import HotkeyListener
-from journal import (FocusState, TodoItem, append_browse_note, append_todo, complete_todo, daily_note_path,
-                     read_daily_context_excerpt, read_focus_state, toggle_focus_step, toggle_focus_step_waiting)
+from journal import (FocusState, TodoItem, append_browse_note, append_exploration_note, append_pseudo_work_correction,
+                     append_todo, complete_todo, daily_note_path, ensure_concerns_file, read_concerns,
+                     read_daily_context_excerpt, read_focus_state, set_focus, toggle_focus_step, toggle_focus_step_waiting,
+                     update_todo_meta, upsert_time_flow_summary)
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
-from llm_client import NOISE_TITLES, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
+from llm_client import (NOISE_TITLES, ConcernContext, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question,
+                        summarize_trace)
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
-from ui_popup import BROWSE_TITLE, FOCUS_WRITE_ERROR, TITLE, BrowseAction, BrowseStatus, Desktop, FocusRefinement, LongAwayAction
+from ui_popup import (BROWSE_TITLE, FOCUS_WRITE_ERROR, TITLE, BrowseAction, BrowseStatus, ChoreAction, Desktop,
+                      ExploreAction, FocusRefinement, LongAwayAction)
 from window_control import WindowController, WindowRef
 
 
 log = logging.getLogger("work-ledger")
 T = TypeVar("T")
 RECALL_TITLE = {"afk_return": "回到任务 · AFK 返回", "distraction": "回到任务 · 娱乐停留"}
-RESULT = {"passed": "通过", "partial": "部分通过", "failed": "未通过", "skipped": "已跳过", "fallback": "保底"}
+RESULT = {"passed": "通过", "partial": "部分通过", "failed": "未通过", "skipped": "已跳过", "fallback": "保底",
+          "explore": "限时探索", "pseudo_work": "待确认伪工作"}
+BudgetKey = tuple[date, str, int]
 
 
 @dataclass(frozen=True)
@@ -91,14 +97,21 @@ def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
     return ctx.app, ctx.title, ctx.browser
 
 
-def _focus_context(state: FocusState, filler: TodoItem | None = None) -> FocusContext | None:
+def _focus_context(state: FocusState, filler: TodoItem | None = None, *, goal: Goal | None = None,
+                   concerns: list[ConcernContext] | None = None, spent_minutes: float = 0.0) -> FocusContext | None:
     item = state.current
-    if item is None:
+    target = goal if goal is not None else (item.goal if item is not None else Goal())
+    if not (target.title or concerns):
         return None
-    actionable = [step.text for step in item.actionable_steps]
-    return dict(title=item.title, necessity=item.necessity, next_step=actionable[0] if actionable else "",
-                remaining_steps=[step.text for step in item.steps if not step.done],
-                waiting_steps=[step.text for step in item.waiting_steps], actionable_steps=actionable,
+    if item is not None and item.title != target.title:
+        item = None
+    actionable = [step.text for step in item.actionable_steps] if item is not None else []
+    return dict(title=target.title, necessity=item.necessity if item is not None else "",
+                next_step=actionable[0] if actionable else "",
+                remaining_steps=[step.text for step in item.steps if not step.done] if item is not None else [],
+                waiting_steps=[step.text for step in item.waiting_steps] if item is not None else [],
+                actionable_steps=actionable, concerns=concerns or [], quadrant=target.quadrant, concern=target.concern,
+                budget_minutes=target.budget_minutes, spent_minutes=round(spent_minutes, 1),
                 lightweight_todos=[todo.title for todo in state.lightweight_todos],
                 active_filler=filler.title if filler is not None else "")
 
@@ -134,6 +147,9 @@ class Quiz:
     silent_grading: bool = False
     focus: FocusState | None = None
     away_minutes: float | None = None
+    goal: Goal | None = None
+    spent_minutes: float = 0.0
+    focus_context: FocusContext | None = None
 
 
 class App:
@@ -156,12 +172,21 @@ class App:
         self._filler_title_count = 0
         self._gap_day = datetime.fromtimestamp(time()).date()
         self.capture_paused = Event()
-        if self._is_paused():
+        self.capture_lock = Lock()
+        if self._is_paused() or (self.checkpoint is not None and self.checkpoint.explore_started_at):
             self.capture_paused.set()
         self.quit = False
         self.polling = False
         self.manual = False
         self.pending_wrap_up = False
+        self.switch_after_settlement = False
+        self.goal_changes: list[tuple[float, Goal]] = []
+        self.budget_extensions: dict[BudgetKey, int | None] = {}
+        self.chore_prompt: BudgetKey | None = None
+        self.explore_revision = 0
+        self.explore_open = False
+        self.explore_remind_at = 0.0
+        self.explore_conclusion = ""
         self.next_poll = 0.0
         self.next_capture = 0.0
         self.frames: deque[tuple[float, bytes]] = deque(maxlen=4)
@@ -222,6 +247,7 @@ class App:
                 ("记一条待办...", self._add_todo),
                 (self._browse_menu_text, self._show_browse_manager),
                 ("打开今日日记", self._open_today_journal),
+                ("打开长期关切", self._open_concerns),
                 None,
                 ("积分账本", ledger_submenu),
                 ("查看统计", self._show_stats),
@@ -272,6 +298,7 @@ class App:
                 if self.manual:
                     self.manual = False
                     self.pending_wrap_up = False
+                    self.switch_after_settlement = False
                     self.ui.refresh_menu()
                     self.ui.close_quiz_window()
                 if self.quiz:
@@ -285,6 +312,8 @@ class App:
             self._expire_browse_day(now)
             if 0 < self.checkpoint.paused_until <= now:
                 self._resume_tracking(automatic=True)
+            if self.checkpoint.explore_started_at:
+                self._observe_exploration(now)
             paused = self._is_paused(now)
             if paused:
                 self.capture_paused.set()
@@ -298,6 +327,7 @@ class App:
     def _poll(self) -> None:
         checkpoint = self.checkpoint
         guard_only = self._is_paused()
+        revision = self.explore_revision
         self.polling = True
         self.next_poll = monotonic() + self.settings.poll_seconds
         self._sync_gap_anchor()
@@ -306,20 +336,23 @@ class App:
             snapshot = self.tracker.poll(checkpoint.anchor, guard_only=guard_only)
             work_win: WindowRef | None = None
             dist_win: WindowRef | None = None
-            if snapshot.active and snapshot.current:
+            if snapshot.active and snapshot.current and not checkpoint.explore_started_at:
                 if snapshot.current.kind == "work" and not guard_only:
                     work_win = self.windows.capture_matching_window(snapshot.current)
                 elif snapshot.current.kind == "distraction":
                     dist_win = self.windows.capture_matching_window(snapshot.current)
-            eligible = (not guard_only and self.capture and snapshot.capture_ready and not self.capture_paused.is_set()
-                        and monotonic() >= self.next_capture and time() - snapshot.now <= 5)
-            frame = self.capture.capture(snapshot.current) if eligible else None
+            with self.capture_lock:
+                eligible = (not guard_only and self.capture and snapshot.capture_ready
+                            and revision == self.explore_revision and not self.capture_paused.is_set()
+                            and monotonic() >= self.next_capture and time() - snapshot.now <= 5)
+                frame = self.capture.capture(snapshot.current) if eligible else None
             return snapshot, (time(), frame) if frame else None, bool(eligible), work_win, dist_win
 
         def complete(result):
             self.polling = False
             snapshot, frame, attempted, work_win, dist_win = result
-            if checkpoint.anchor != self.checkpoint.anchor or guard_only != self._is_paused():
+            if (checkpoint.anchor != self.checkpoint.anchor or guard_only != self._is_paused()
+                    or revision != self.explore_revision):
                 self.next_poll = 0
                 return
             if self.aw_problem:
@@ -361,11 +394,96 @@ class App:
 
         self._background(read, complete, failure)
 
+    def _remember_goal(self, state: FocusState, now: float) -> None:
+        item = state.current
+        if self.checkpoint is None or (item is not None and item.quadrant == "explore"):
+            return
+        goal = item.goal if item is not None else Goal()
+        changes = self.goal_changes
+        if not changes:
+            midnight = datetime.combine(state.when.date(), datetime.min.time()).timestamp()
+            changes.append((max(self.checkpoint.anchor, midnight), goal))
+            return
+        while len(changes) > 1 and changes[1][0] <= self.checkpoint.anchor:
+            del changes[0]
+        since, previous = changes[-1]
+        if previous == goal or now < since:
+            return
+        if previous.title == goal.title:
+            changes[-1] = since, goal
+            return
+        changes.append((now, goal))
+
+    def _block_goals(self, block: Block) -> tuple[Goal, tuple[GoalSpan, ...]]:
+        changes = self.goal_changes
+        if not changes or block.start < changes[0][0]:
+            state = read_focus_state(self.settings.journal, datetime.fromtimestamp(block.start))
+            item = state.current
+            initial = item.goal if item is not None and item.quadrant != "explore" else Goal()
+            changes = [(block.start, initial), *changes]
+        planned: list[GoalSpan] = []
+        index = 0
+        for start, end in block.intervals:
+            while index + 1 < len(changes) and changes[index + 1][0] < end:
+                boundary, _ = changes[index + 1]
+                if boundary > start:
+                    planned.append((start, boundary, changes[index][1]))
+                    start = boundary
+                index += 1
+            planned.append((start, end, changes[index][1]))
+        return changes[index][1], tuple(planned)
+
+    def _goal_minutes(self, goal: Goal, now: float, spans: tuple[GoalSpan, ...] = ()) -> float:
+        if not goal.title:
+            return 0.0
+        hour = self.settings.triggers.day_start_hour
+        start = logical_day_start(logical_day(now, hour), hour)
+        unbooked = sum(end - max(begin, start) for begin, end, target in spans
+                       if target.title == goal.title and target.quadrant != "explore" and end > start)
+        return (self.ledger.goal_spent_seconds(goal.title, start) + unbooked) / 60
+
+    def _focus_minutes(self, item: TodoItem) -> float:
+        block = build_block(self.latest.work) if self.latest is not None else None
+        return self._goal_minutes(item.goal, time(), self._block_goals(block)[1] if block else ())
+
+    def _write_time_flow(self, day: date) -> Path | None:
+        journal = self.settings.journal
+        if not journal.enabled:
+            return None
+        hour = self.settings.triggers.day_start_hour
+        start = logical_day_start(day, hour)
+        end = logical_day_start(day + timedelta(days=1), hour)
+        when = datetime.combine(day, datetime.min.time())
+        return upsert_time_flow_summary(journal, self.ledger.time_flow_markdown(start, end), when)
+
+    def _without_exploration(self, snapshot: Snapshot) -> Snapshot:
+        excluded = self.ledger.explore_intervals(self.checkpoint.anchor)
+        started = self.checkpoint.explore_started_at
+        if started and started < snapshot.now:
+            excluded.append((started, snapshot.now))
+        if not excluded:
+            return snapshot
+
+        def overlaps(start: float, end: float) -> bool:
+            return any(left < end and right > start for left, right in excluded)
+
+        recall = snapshot.recall
+        if recall and recall[0] == "afk_return" and overlaps(recall[1], snapshot.now):
+            recall = None
+        if not started:
+            self.distraction_resume_at = max(self.distraction_resume_at, *(end for _, end in excluded))
+        since = snapshot.distraction_since
+        if since is not None:
+            since = max(since, *(end for _, end in excluded))
+        return replace(snapshot, work=subtract_intervals(snapshot.work, excluded), recall=recall, distraction_since=since,
+                       afk_gaps=[(start, end) for start, end in snapshot.afk_gaps if not overlaps(start, end)])
+
     def _rollover_if_needed(self, snapshot: Snapshot) -> Snapshot:
         triggers = self.settings.triggers
         cutoff = logical_day_start(logical_day(snapshot.now, triggers.day_start_hour), triggers.day_start_hour)
         if self.checkpoint.anchor >= cutoff:
             return snapshot
+        old_day = logical_day(self.checkpoint.anchor, triggers.day_start_hour)
         previous_days, current_work = split_by_day(snapshot.work, cutoff, triggers.day_start_hour)
         min_seconds = triggers.day_rollover_min_seconds
         for day, boundary, spans in previous_days:
@@ -376,8 +494,10 @@ class App:
             if net_seconds >= min_seconds:
                 ratio = self.settings.scoring.fallback_ratio
                 comment = f"跨日自动保底入账（{day.isoformat()}）"
+                goal, spans = self._block_goals(block)
                 record_id, credited, cents = self.ledger.save_fallback(
-                    block, "day_rollover", ratio, self.checkpoint, next_anchor=boundary, comment=comment
+                    block, "day_rollover", ratio, self.checkpoint, next_anchor=boundary, comment=comment,
+                    goal=goal, goal_spans=spans,
                 )
                 self.checkpoint = replace(self.checkpoint, anchor=boundary, deduction=0)
                 notice = (
@@ -398,9 +518,175 @@ class App:
         if self.checkpoint.anchor < cutoff:
             self.ledger.advance_anchor(self.checkpoint, cutoff)
             self.checkpoint = replace(self.checkpoint, anchor=cutoff, deduction=0)
+        days = {old_day, logical_day(cutoff, triggers.day_start_hour) - timedelta(days=1)}
+        days.update(day for day, _, _ in previous_days)
+        for day in sorted(days):
+            self._write_time_flow(day)
+        previous_day = max(days)
+        self.budget_extensions = {key: value for key, value in self.budget_extensions.items() if key[0] > previous_day}
         self._clear_followup()
         self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= cutoff), maxlen=4)
         return replace(snapshot, work=current_work)
+
+    def _start_exploration(self, title: str, budget_minutes: int | None = None, concern: str = "") -> bool:
+        title = " ".join(title.split())
+        if not title or not self.monitoring:
+            return False
+        if self.checkpoint.explore_started_at:
+            self.ui.notify("限时探索", "请先结束正在进行的探索。")
+            return False
+        if self.quiz or self.manual:
+            self.ui.notify("限时探索", "请先完成当前区块的结算。")
+            return False
+        now = time()
+        budget = budget_minutes or 10
+        until = now + budget * 60
+        with self.capture_lock:
+            self.ledger.set_explore_state(now, until, title, budget, concern=concern)
+            self.checkpoint = replace(self.checkpoint, explore_started_at=now, explore_until=until, explore_title=title,
+                                      explore_budget_minutes=budget, explore_overruns=0, explore_concern=concern)
+            self.capture_paused.set()
+            self.explore_revision += 1
+        self.explore_conclusion = ""
+        self.explore_remind_at = 0.0
+        self.next_poll = 0.0
+        self.intentional_work_since = None
+        self._clear_followup()
+        self._close_long_away_split()
+        self._close_chore_prompt()
+        if self.browse_prompt is not None:
+            self._close_browse()
+        self._show_exploration_anchor(now)
+        return True
+
+    def _exploration_status(self, now: float | None = None) -> str:
+        cp = self.checkpoint
+        if cp is None or not cp.explore_started_at:
+            return ""
+        remaining = cp.explore_until - (time() if now is None else now)
+        minutes, seconds = divmod(ceil(abs(remaining)), 60)
+        label = "限时探索" if remaining > 0 else "限时探索已超时"
+        sign = "剩 " if remaining > 0 else "+"
+        title = f"{cp.explore_title[:34]}…" if len(cp.explore_title) > 35 else cp.explore_title
+        return f"⏳ {label}：{title}（{sign}{minutes:02d}:{seconds:02d}）"
+
+    def _show_exploration_anchor(self, now: float) -> None:
+        start = self.checkpoint.explore_started_at
+        overdue = now >= self.checkpoint.explore_until
+        actions = [("立即收口", self._open_explore_closeout)] if overdue else [
+            ("结束回主线", lambda: self._finish_exploration(start)), ("面板", self._open_panel)
+        ]
+        self.ui.update_gap_anchor(self.checkpoint.explore_title, (), "",
+                                  [(label, lambda run=run: self.actions.put(run)) for label, run in actions],
+                                  detail=self._exploration_status(now), exploration=True)
+
+    def _observe_exploration(self, now: float) -> None:
+        self._show_exploration_anchor(now)
+        if now >= max(self.checkpoint.explore_until, self.explore_remind_at):
+            self._open_explore_closeout()
+
+    def _open_panel(self) -> None:
+        if self.ui._panel_window is None:
+            self._toggle_panel()
+
+    def _open_explore_closeout(self) -> None:
+        cp = self.checkpoint
+        if not cp.explore_started_at or self.explore_open or self.ui.modal or self.quiz or self.manual:
+            return
+        self.explore_open = True
+
+        def chosen(action: ExploreAction, conclusion: str) -> None:
+            self.actions.put(lambda: self._explore_choice(cp.explore_started_at, action, conclusion))
+
+        self.ui.show_explore_closeout(cp.explore_title, cp.explore_budget_minutes, cp.explore_overruns,
+                                      self.explore_conclusion, chosen)
+
+    def _explore_choice(self, start: float, action: ExploreAction, conclusion: str) -> None:
+        cp = self.checkpoint
+        if cp.explore_started_at != start:
+            return
+        self.explore_open = False
+        now = time()
+        self.explore_conclusion = conclusion
+        if action == "dismiss":
+            self.explore_remind_at = now + 180
+            return
+        if action in ("extend_5", "extend_10"):
+            until = max(cp.explore_until, now) + (300 if action == "extend_5" else 600)
+            count = cp.explore_overruns + 1
+            self.ledger.set_explore_state(start, until, cp.explore_title, cp.explore_budget_minutes, count,
+                                          concern=cp.explore_concern)
+            self.checkpoint = replace(cp, explore_until=until, explore_overruns=count)
+            self.explore_remind_at = 0.0
+            self._show_exploration_anchor(now)
+            return
+        self._finish_exploration(start, return_window=action == "finish")
+        if action == "wrap_up" and not self._is_paused():
+            self._toggle_wrap_up()
+
+    def _finish_exploration(self, start: float, *, return_window: bool = True) -> None:
+        cp = self.checkpoint
+        if not start or cp.explore_started_at != start:
+            return
+        now = time()
+        if not self.ledger.clear_explore_state(now, expected_start=start):
+            return
+        self.checkpoint = replace(cp, explore_started_at=0.0, explore_until=0.0, explore_title="",
+                                  explore_budget_minutes=0, explore_overruns=0, explore_concern="")
+        self.explore_revision += 1
+        if self.explore_open:
+            self.ui.close_timebox()
+            self.explore_open = False
+        self.explore_remind_at = 0.0
+        self.distraction_resume_at = max(self.distraction_resume_at, now)
+        self.next_poll = 0.0
+        if not self.quiz and not self._is_paused(now):
+            self.capture_paused.clear()
+        append_exploration_note(self.settings.journal, title=cp.explore_title, started_at=start, ended_at=now,
+                                budget_minutes=cp.explore_budget_minutes, overruns=cp.explore_overruns,
+                                conclusion=self.explore_conclusion, concern=cp.explore_concern)
+        hour = self.settings.triggers.day_start_hour
+        day, today = logical_day(start, hour), logical_day(now, hour)
+        while day < today:
+            self._write_time_flow(day)
+            day += timedelta(days=1)
+        if self._is_paused(now):
+            self._write_time_flow(today)
+        self._sync_gap_anchor()
+        if return_window:
+            app, title, browser = _last_work_context(self.latest.work if self.latest is not None else [])
+            self.windows.return_to_work(self.last_work_window, fallback_app=app, fallback_title=title,
+                                        fallback_browser=browser)
+
+    def _close_chore_prompt(self) -> None:
+        if self.chore_prompt is not None:
+            self.chore_prompt = None
+            self.ui.close_timebox()
+
+    def _observe_chore(self, item: TodoItem | None, snapshot: Snapshot, block: Block | None) -> bool:
+        if not snapshot.active or block is None or item is None or item.quadrant != "chore" or item.budget_minutes is None:
+            return False
+        day = logical_day(snapshot.now, self.settings.triggers.day_start_hour)
+        key = (day, item.title, item.budget_minutes)
+        extra = self.budget_extensions.get(key, 0)
+        spent = self._goal_minutes(item.goal, snapshot.now, self._block_goals(block)[1])
+        if extra is None or spent < item.budget_minutes + extra:
+            return False
+        self.chore_prompt = key
+        self.ui.show_chore_budget(item.title, spent, item.budget_minutes + extra,
+                                  lambda action: self.actions.put(lambda: self._finish_chore_prompt(key, action)))
+        return True
+
+    def _finish_chore_prompt(self, key: BudgetKey, action: ChoreAction) -> None:
+        if key != self.chore_prompt:
+            return
+        self._close_chore_prompt()
+        if action == "settle":
+            self.budget_extensions[key] = None
+            self.switch_after_settlement = True
+            self._settle_now()
+            return
+        self.budget_extensions[key] = None if action == "mute" else (self.budget_extensions.get(key) or 0) + 15
 
     def _clear_followup(self) -> None:
         self.followup = None
@@ -784,8 +1070,10 @@ class App:
         if action == "fallback":
             ratio = self.settings.scoring.fallback_ratio
             comment = f"长离开前未结算保底入账（离开 {away_minutes:.0f} 分钟）"
+            goal, spans = self._block_goals(split.block)
             record_id, credited, cents = self.ledger.save_fallback(
-                split.block, "long_away", ratio, self.checkpoint, next_anchor=split.gap_end, comment=comment
+                split.block, "long_away", ratio, self.checkpoint, next_anchor=split.gap_end, comment=comment,
+                goal=goal, goal_spans=spans,
             )
             self.checkpoint = replace(self.checkpoint, anchor=split.gap_end, deduction=0)
             self._clear_followup()
@@ -804,8 +1092,25 @@ class App:
 
     def _observe(self, snapshot: Snapshot) -> None:
         self._expire_browse_day(snapshot.now)
+        state = read_focus_state(self.settings.journal, datetime.fromtimestamp(snapshot.now))
+        item = state.current
+        if (item is not None and item.quadrant == "explore" and not self.checkpoint.explore_started_at
+                and not (self.quiz or self.manual or self.ui.modal)):
+            if update_todo_meta(self.settings.journal, item.line_index, state.when, expected=item, clear_focus=True):
+                self._start_exploration(item.title, item.budget_minutes, item.concern)
+                state = read_focus_state(self.settings.journal, state.when)
+                item = state.current
+        self._remember_goal(state, snapshot.now)
+        exploring = bool(self.checkpoint.explore_started_at)
+        snapshot = self._without_exploration(snapshot)
+        if exploring:
+            self._observe_exploration(snapshot.now)
+        if self.chore_prompt is not None and not (
+            item is not None and (item.title, item.budget_minutes) == self.chore_prompt[1:] and item.quadrant == "chore"
+        ):
+            self._close_chore_prompt()
         was_in_leisure = self.leisure_session is not None
-        leisure = self._observe_leisure(snapshot)
+        leisure = not exploring and self._observe_leisure(snapshot)
         if leisure:
             if self.browse_prompt is not None:
                 self._close_browse()
@@ -816,7 +1121,7 @@ class App:
         if self._is_paused(snapshot.now):
             self.capture_paused.set()
             self._tracking_status(now=snapshot.now)
-            if not self.ui.modal:
+            if not self.ui.modal and not exploring:
                 self._observe_browse(snapshot, 0.0)
             return
         if not self.quiz and not self.ui.modal and not self.followup_open and not self.long_away_open and (not leisure or self.manual):
@@ -831,7 +1136,7 @@ class App:
         suffix = " · 等待浏览器扩展" if not snapshot.has_web else ""
         if not self.quiz:
             self._tracking_status(f"区块 {progress / 60:.1f} 分钟{suffix}", snapshot.now)
-        if self.quiz or self.ui.modal or self.followup_open or self.long_away_open:
+        if self.quiz or self.ui.modal or self.followup_open or self.long_away_open or self.chore_prompt is not None:
             return
         if self.manual:
             self.manual = False
@@ -843,12 +1148,15 @@ class App:
                     self._enter_wrap_up(reason="当前区块无未结算工时，")
                 else:
                     self.ui.notify("立即结算", "当前区块还没有可结算工时。")
+                    self._after_settlement()
                 return
             self._start_block(block, "manual")
             return
-        if self._observe_browse(snapshot, progress) or leisure:
+        if exploring or self._observe_browse(snapshot, progress) or leisure:
             return
         if self._observe_long_away(snapshot):
+            return
+        if self._observe_chore(item, snapshot, block):
             return
         triggers = self.settings.triggers
         if snapshot.active and progress >= triggers.focus_seconds:
@@ -871,6 +1179,8 @@ class App:
             return
         previous_work = [replace(span, end=min(span.end, since)) for span in snapshot.work if span.start < since]
         evidence = build_block(previous_work)
+        if evidence is None:
+            return
         chosen = self._frames_for(evidence.start, since, 1)
         work_app, work_title, work_browser = _last_work_context(previous_work)
         self.ledger.remember_recall(snapshot.now, signal_key)
@@ -943,6 +1253,7 @@ class App:
         if state is None or state.when.date() != today.date():
             state = read_focus_state(journal, today)
             pick = None
+        self._remember_goal(state, now)
         focus = state.current
         filler = self._filler_for(state)
         if focus is not None and pick is not None and pick in state.lightweight_todos:
@@ -950,6 +1261,9 @@ class App:
             self._filler_title_count = sum(item.title == pick.title for item in state.items)
             wake = True
         self.active_filler = filler
+        if self.checkpoint is not None and self.checkpoint.explore_started_at:
+            self._show_exploration_anchor(now)
+            return filler
         waiting = focus.waiting_steps if focus is not None else ()
         if not self.monitoring or self._is_paused(now) or focus is None or not (waiting or filler):
             self.ui.close_gap_anchor()
@@ -970,10 +1284,6 @@ class App:
             self.active_filler = None
             self._sync_gap_anchor()
 
-        def open_panel() -> None:
-            if self.ui._panel_window is None:
-                self._toggle_panel()
-
         actions = []
         light = next(iter(state.lightweight_todos), None)
         cue = f"可填缝：{light.title}" if light is not None else "等待推进中 · 可在面板加子步或挑一条 #轻 小事"
@@ -987,9 +1297,11 @@ class App:
             index = focus.steps.index(waiting[0])
             for text, edit in (("结束等待", toggle_focus_step_waiting), ("完成等待", toggle_focus_step)):
                 actions.append((text, lambda edit=edit: edit_note(lambda: edit(journal, index, state.when, expected=focus))))
-        actions.append(("面板", open_panel))
+        actions.append(("面板", self._open_panel))
+        detail = focus.goal.description(self._focus_minutes(focus)) if focus.budget_minutes else focus.goal.description()
         self.ui.update_gap_anchor(focus.title, tuple(step.text for step in waiting), cue,
-                                  [(text, lambda run=run: self.actions.put(run)) for text, run in actions], wake=wake)
+                                  [(text, lambda run=run: self.actions.put(run)) for text, run in actions],
+                                  wake=wake, **({"detail": detail} if detail else {}))
         return filler
 
     def _toggle_panel(self) -> None:
@@ -1007,10 +1319,15 @@ class App:
             todo=self._record_todo if journal.enabled else None, activate=self.windows.activate,
             focus_settings=journal if journal.enabled else None, analyze_focus=self._analyze_focus,
             extract_focus_steps=self._extract_focus_steps, sync_focus=self._sync_gap_anchor,
+            focus_minutes=self._focus_minutes, start_exploration=self._start_exploration,
+            exploration_status=self._exploration_status,
+            finish_exploration=lambda: self._finish_exploration(self.checkpoint.explore_started_at),
+            open_concerns=self._open_concerns if journal.enabled else None,
         )
 
     def _show_stats(self) -> None:
-        self.ui.info("工作与奖励统计", self.ledger.stats("all", self.settings.reward_unit))
+        self.ui.info("工作与奖励统计", self.ledger.stats("all", self.settings.reward_unit,
+                                                         day_start_hour=self.settings.triggers.day_start_hour))
 
     def _show_redemptions(self) -> None:
         self.ui.info("账本变动记录", self.ledger.redemptions_text(self.settings.reward_unit))
@@ -1038,6 +1355,17 @@ class App:
         except OSError as exc:
             self.ui.notify(title, f"无法打开今日日记 {path.name}。{exc}")
 
+    def _open_concerns(self) -> None:
+        title = "打开长期关切"
+        path = ensure_concerns_file(self.settings.journal)
+        if path is None:
+            self.ui.notify(title, "未找到长期关切文件，请检查 Obsidian 日记配置。")
+            return
+        try:
+            self._open_file(path)
+        except OSError as exc:
+            self.ui.notify(title, f"无法打开 {path.name}。{exc}")
+
     def _add_todo(self) -> None:
         if not self.settings.journal.enabled:
             self.ui.notify("记一条待办", "启用 Obsidian 日记后即可记待办。")
@@ -1046,10 +1374,11 @@ class App:
         if text is not None:
             self._record_todo(text)
 
-    def _record_todo(self, text: str) -> bool:
+    def _record_todo(self, text: str, *, quadrant: str | None = None, budget_minutes: int | None = None,
+                     concern: str | None = None) -> bool:
         if not text.strip():
             return False
-        path = append_todo(self.settings.journal, text)
+        path = append_todo(self.settings.journal, text, quadrant=quadrant, budget_minutes=budget_minutes, concern=concern)
         message = f"已记入 {path.name}" if path is not None else "未能写入今天的 Obsidian 日记。"
         self.ui.notify("记一条待办", message)
         if path is not None:
@@ -1086,7 +1415,8 @@ class App:
                             local_time=f"{local_time:%H:%M}", trace=block.trace if block else None,
                             current_window=current_window, daily_note=read_daily_context_excerpt(journal, local_time),
                             user_note=details.feedback, kept_steps=details.kept_steps,
-                            discarded_steps=details.discarded_steps),
+                            discarded_steps=details.discarded_steps, concerns=read_concerns(journal),
+                            quadrant=focus.quadrant, concern=focus.concern, budget_minutes=focus.budget_minutes),
             complete,
             lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没理出来，请稍后再试。"),
             dispatch=None if refinement is None else lambda callback: callback(),
@@ -1200,6 +1530,7 @@ class App:
             self._clear_followup()
         if self.long_away_open:
             self._close_long_away_split()
+        self._close_chore_prompt()
         self._manual_settlement(wrap_up=False)
 
     def _wrap_up_menu_text(self, _item=None) -> str:
@@ -1210,10 +1541,14 @@ class App:
         return "今日收工"
 
     def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
+        if self.checkpoint.explore_started_at:
+            self._finish_exploration(self.checkpoint.explore_started_at, return_window=False)
         self.ui.close_gap_anchor()
         self._clear_followup()
         self._close_long_away_split()
+        self._close_chore_prompt()
         self.pending_wrap_up = False
+        self.switch_after_settlement = False
         now = time()
         resume_at = self._next_day_boundary(now)
         new_anchor = max(self.checkpoint.anchor, now)
@@ -1225,6 +1560,7 @@ class App:
         self.frames.clear()
         self._tracking_status(self._pause_status_text(), now)
         self.ui.refresh_menu()
+        self._write_time_flow(logical_day(now, self.settings.triggers.day_start_hour))
         resume_text = datetime.fromtimestamp(resume_at).strftime("%m-%d %H:%M")
         summary = f"已进入今日收工，将在 {resume_text} 自动恢复计时（期间可随时在托盘手动恢复）。"
         if notify:
@@ -1247,7 +1583,7 @@ class App:
         self._sync_gap_anchor()
         self.latest = None
         self.frames.clear()
-        if not self.quiz:
+        if not self.quiz and not self.checkpoint.explore_started_at:
             self.capture_paused.clear()
         self.next_poll = 0.0
         self.next_capture = 0.0
@@ -1259,6 +1595,8 @@ class App:
             self.ui.notify("恢复计时", "已提前结束收工状态，从现在起重新开始记录专注工时。")
 
     def _toggle_wrap_up(self) -> None:
+        if self.checkpoint.explore_started_at:
+            self._finish_exploration(self.checkpoint.explore_started_at, return_window=False)
         if self.browse_prompt is not None:
             self._close_browse()
         if self._is_paused():
@@ -1282,6 +1620,7 @@ class App:
             self._clear_followup()
         if self.long_away_open:
             self._close_long_away_split()
+        self._close_chore_prompt()
         self.pending_wrap_up = True
         self.ui.refresh_menu()
         self._manual_settlement(wrap_up=True)
@@ -1289,6 +1628,7 @@ class App:
     def _cancel_manual(self) -> None:
         log.info("已取消手动结算请求 | wrap_up=%s", self.pending_wrap_up)
         self.manual = False
+        self.switch_after_settlement = False
         if self.pending_wrap_up:
             self.pending_wrap_up = False
             self.ui.refresh_menu()
@@ -1336,7 +1676,10 @@ class App:
         self._close_long_away_split()
         frames = self._frames_for(block.start, block.end, 3)
         target_anchor = block.end if next_anchor is None else next_anchor
-        record_id = self.ledger.save_pending(block, trigger, self.checkpoint, next_anchor=target_anchor)
+        goal, spans = self._block_goals(block)
+        spent = self._goal_minutes(goal, block.start, spans)
+        record_id = self.ledger.save_pending(block, trigger, self.checkpoint, next_anchor=target_anchor,
+                                             goal=goal, goal_spans=spans)
         self.checkpoint = replace(self.checkpoint, anchor=target_anchor, deduction=0)
         self.latest = None
         log.info("开始区块复盘 | #%d trigger=%s 原始 %.2f 分钟，锚点推进至 %s",
@@ -1351,6 +1694,8 @@ class App:
                 ended_at=block.end,
                 raw_seconds=block.raw_seconds,
                 away_minutes=away_minutes,
+                goal=goal,
+                spent_minutes=spent,
             ),
             frames,
         )
@@ -1379,7 +1724,13 @@ class App:
         self.capture_paused.set()
         self.frames.clear()
         quiz.focus = read_focus_state(self.settings.journal, datetime.fromtimestamp(quiz.ended_at or time()))
-        focus = _focus_context(quiz.focus, self._filler_for(quiz.focus))
+        if quiz.goal is None and quiz.focus.current is not None:
+            quiz.goal = quiz.focus.current.goal
+            quiz.spent_minutes = self._focus_minutes(quiz.focus.current)
+        concerns: list[ConcernContext] = [{"name": item.name, "detail": item.detail}
+                                          for item in read_concerns(self.settings.journal)]
+        quiz.focus_context = _focus_context(quiz.focus, self._filler_for(quiz.focus), goal=quiz.goal, concerns=concerns,
+                                            spent_minutes=quiz.spent_minutes)
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
 
         def generated(questions):
@@ -1403,7 +1754,7 @@ class App:
             self.ui.show_busy(quiz.title, "正在根据最近工作记录生成验收题，请稍候…")
         self._background(
             lambda: self.llm.generate(quiz.trace, frames, quiz.recall is not None, recall_trigger=recall_trigger,
-                                      focus=focus, away_minutes=quiz.away_minutes),
+                                      focus=quiz.focus_context, away_minutes=quiz.away_minutes),
             generated,
             lambda error: self._llm_failed(error) if self.quiz is quiz else None,
         )
@@ -1420,8 +1771,13 @@ class App:
         is_distraction = bool(quiz.recall and quiz.recall.trigger == "distraction")
         submit_label = "提交并切回工作" if is_distraction else "提交答案"
         focus = quiz.focus.current if quiz.focus else None
+        summary = focus.summary if focus is not None and (quiz.goal is None or focus.title == quiz.goal.title) else (
+            quiz.goal.title if quiz.goal is not None else ""
+        )
+        if not quiz.recall and quiz.goal is not None:
+            summary = " · ".join(part for part in (summary, quiz.goal.description(quiz.spent_minutes)) if part)
         self.ui.quiz(quiz.title, quiz.questions, answered, hint, submit_label=submit_label,
-                     focus_summary=focus.summary if focus is not None else "")
+                     focus_summary=summary)
 
     def _recall_anchor(self, step_text: str, *, is_user_step: bool) -> str:
         state = read_focus_state(self.settings.journal, datetime.fromtimestamp(time()))
@@ -1486,14 +1842,13 @@ class App:
 
     def _grade(self, quiz: Quiz) -> None:
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
-        focus = _focus_context(quiz.focus, self._filler_for(quiz.focus)) if quiz.focus else None
         self.ui.status("正在评阅作答…")
         if not quiz.silent_grading:
             self.ui.show_busy(quiz.title, "正在评阅你的作答，请稍候…")
         self._background(
             lambda: self.llm.grade(quiz.questions, quiz.answers, self.settings.scoring,
                                    trace=quiz.trace, recall=quiz.recall is not None,
-                                   recall_trigger=recall_trigger, focus=focus),
+                                   recall_trigger=recall_trigger, focus=quiz.focus_context),
             lambda grade: self._book(quiz, grade) if self.quiz is quiz else None,
             lambda error: self._llm_failed(error) if self.quiz is quiz else None,
         )
@@ -1501,8 +1856,11 @@ class App:
     def _book(self, quiz: Quiz, grade: Grade | None = None) -> None:
         scoring = self.settings.scoring
         focus = quiz.focus.current if quiz.focus else None
-        show_card = (self.monitoring and grade is not None
-                     and not quiz.silent_grading and self.ui.quiz_window_visible())
+        if focus is not None and quiz.goal is not None and focus.title != quiz.goal.title:
+            focus = None
+        pseudo = bool(quiz.record_id is not None and grade is not None and grade.pseudo_work)
+        show_card = pseudo or (self.monitoring and grade is not None
+                               and not quiz.silent_grading and self.ui.quiz_window_visible())
         result_title = ""
         result_message = ""
         status_label = ""
@@ -1527,15 +1885,24 @@ class App:
             result_message = f"{score}\n本区块扣减 {deduction / 60:.2f} 分钟。"
         if quiz.record_id is not None:
             status, ratio = scoring.result(grade.score) if grade else ("skipped", scoring.skip_ratio)
-            minutes, cents = self.ledger.settle(quiz.record_id, status, ratio, grade)
-            status_label = RESULT[status]
+            credited, cents = self.ledger.settle(quiz.record_id, status, ratio, grade, pseudo_work=pseudo)
+            status_label = RESULT["pseudo_work" if pseudo else status]
             settled_cents = cents
-            message = (f"#{quiz.record_id} {status_label}，入账 {minutes / 60:.2f} 分钟，"
+            message = (f"#{quiz.record_id} {status_label}，入账 {credited / 60:.2f} 分钟，"
                        f"奖励 {amount_text(cents)} {self.settings.reward_unit}。")
             feedback = f"\n得分 {grade.score:g}：{grade.comment}" if grade else ""
-            result_title = "工作区块已入账"
+            result_title = "请确认这段工时" if pseudo else "工作区块已入账"
+            if pseudo:
+                original_seconds, original_cents = self.ledger.pseudo_work_original(quiz.record_id)
+                original_message = (f"本段默认按伪工作记 0 积分。原评阅可入账 {original_seconds / 60:.2f} 分钟 / "
+                                    f"{amount_text(original_cents)} {self.settings.reward_unit}。")
+                feedback += f"\n{grade.pseudo_work_reason}\n{original_message}"
             result_message = message + feedback
         note_path = None
+        attribution = quiz.goal.description(quiz.spent_minutes) if quiz.goal is not None else ""
+        if pseudo:
+            attribution = " · ".join(part for part in (attribution, f"隐性伪工作（待确认） · {grade.pseudo_work_reason}")
+                                     if part)
         if quiz.answers and (self.monitoring or quiz.title.startswith("补测")):
             note_path = append_journal_entry(
                 self.settings.journal,
@@ -1551,6 +1918,7 @@ class App:
                 reward_unit=self.settings.reward_unit,
                 status_label=status_label,
                 focus_summary=focus.summary if focus is not None else "",
+                goal_attribution=attribution,
             )
             if note_path is not None and result_message:
                 result_message += f"\n已记入日记：{note_path.name}"
@@ -1563,12 +1931,55 @@ class App:
         if result_title:
             self.ui.notify(result_title, result_message.replace("\n", " "))
         self._finish_quiz(keep_window=show_card)
+        self._after_settlement()
         if show_card and result_title:
+            if pseudo:
+                self.ui.show_result(result_title, result_message, focus=quiz.focus if focus is not None else None,
+                                    grade=grade, focus_settings=self.settings.journal, focus_changed=self._sync_gap_anchor,
+                                    restore_pseudo=lambda: self._restore_pseudo_work(quiz.record_id, block_start, block_end),
+                                    on_close=self.stop if not self.monitoring else None)
+                return
             if quiz.recall is None and focus is not None:
                 self.ui.show_result(result_title, result_message, focus=quiz.focus, grade=grade,
                                     focus_settings=self.settings.journal, focus_changed=self._sync_gap_anchor)
                 return
             self.ui.show_result(result_title, result_message)
+
+    def _restore_pseudo_work(self, record_id: int, started_at: float | None, ended_at: float | None) -> str:
+        credited, cents, balance = self.ledger.restore_pseudo_work(record_id)
+        unit = self.settings.reward_unit
+        when = datetime.fromtimestamp(ended_at or time())
+        path = append_pseudo_work_correction(self.settings.journal, record_id=record_id, credited_seconds=credited,
+                                             reward_cents=cents, reward_unit=unit, when=when)
+        day = logical_day(started_at or when.timestamp(), self.settings.triggers.day_start_hour)
+        flow_path = self._write_time_flow(day)
+        if self.settings.journal.enabled and (path is None or flow_path is None):
+            raise ValueError("工时已恢复，日记更正未能写完。可点同一按钮重试。")
+        message = (f"#{record_id} 已恢复 {credited / 60:.2f} 分钟，奖励 {amount_text(cents)} {unit}。"
+                   f"\n当前余额 {amount_text(balance)} {unit}。")
+        if path is not None:
+            message += f"\n更正已记入 {path.name}"
+        return message
+
+    def _after_settlement(self) -> None:
+        if self.switch_after_settlement:
+            self.switch_after_settlement = False
+            self.actions.put(self._choose_next_focus)
+
+    def _choose_next_focus(self) -> None:
+        state = read_focus_state(self.settings.journal, datetime.fromtimestamp(time()))
+        if not any(item != state.current for item in state.open_todos):
+            self.ui.notify("切换焦点", "今天没有其他未完成待办。")
+            return
+        item = self.ui._choose_focus(state)
+        if item is None or state.when.date() != datetime.fromtimestamp(time()).date():
+            return
+        if item.quadrant == "explore":
+            self._start_exploration(item.title, item.budget_minutes, item.concern)
+            return
+        if set_focus(self.settings.journal, item.line_index, state.when, expected=item) is None:
+            self.ui.notify("切换焦点", FOCUS_WRITE_ERROR)
+        self._sync_gap_anchor()
 
     def _llm_failed(self, error: Exception) -> None:
         quiz = self.quiz
@@ -1595,18 +2006,19 @@ class App:
                 self._tracking_status("区块 0.0 分钟")
         self.ui.notify("验收异常，已自动保底入账", notice)
         self._finish_quiz(error=True)
+        self._after_settlement()
 
     def _finish_quiz(self, *, error: bool = False, keep_window: bool = False) -> None:
         self.quiz = None
         self.next_capture = 0.0
-        if self._is_paused():
+        if self._is_paused() or (self.checkpoint is not None and self.checkpoint.explore_started_at):
             self.capture_paused.set()
         else:
             self.capture_paused.clear()
             self.next_poll = 0.0
         if not keep_window:
             self.ui.close_quiz_window()
-        if not self.monitoring:
+        if not self.monitoring and not keep_window:
             self.exit_code = int(error)
             self.stop()
 
@@ -1625,6 +2037,8 @@ class App:
                 started_at=pending.started_at,
                 ended_at=pending.ended_at,
                 raw_seconds=pending.raw_seconds,
+                goal=pending.goal if pending.goal.title else None,
+                spent_minutes=self._goal_minutes(pending.goal, pending.started_at) + pending.raw_seconds / 60,
             )
         )
 
@@ -1770,7 +2184,7 @@ def main() -> int:
         ledger = Ledger(database, settings.reward_per_hour)
         try:
             if args.stats:
-                print(ledger.stats(args.stats, settings.reward_unit))
+                print(ledger.stats(args.stats, settings.reward_unit, day_start_hour=settings.triggers.day_start_hour))
                 return 0
             if args.bonus is not None:
                 balance = ledger.add_bonus(args.bonus, args.note or "日常奖励加分")

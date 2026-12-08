@@ -7,8 +7,11 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from types import EllipsisType
+from urllib.parse import unquote
 
 from config import JournalSettings
+from focus import BUDGET_TOKEN, QUADRANT_LABELS, Goal, parse_budget
 from ledger import amount_text
 from llm_client import Grade, Question, summarize_trace
 
@@ -22,7 +25,18 @@ WAITING_TAG = re.compile(r"(?:^|[ \t]+)#等待(?:[ \t]+#等待)*$")
 LIGHTWEIGHT_TAG = re.compile(r"(?:^|[ \t]+)#轻(?:[ \t]+#轻)*$")
 FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 LIST_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+")
+QUADRANT_TAGS = {label: name for name, label in QUADRANT_LABELS.items()}
+GOAL_TAG = re.compile(
+    r"(?:^|[ \t]+)(?:#(?P<quadrant>" + "|".join(QUADRANT_TAGS)
+    + rf")|(?P<budget>@{BUDGET_TOKEN})|\^(?P<concern>\S+))(?=$|[ \t])"
+)
 WRITE_LOCK = Lock()
+
+
+@dataclass(frozen=True)
+class Concern:
+    name: str
+    detail: str
 
 
 @dataclass(frozen=True)
@@ -44,17 +58,28 @@ class TodoItem:
     necessity_index: int | None
     steps: tuple[FocusStep, ...]
     lightweight: bool = False
+    quadrant: str = ""
+    budget_minutes: int | None = None
+    concern: str = ""
 
     def same_snapshot(self, other: "TodoItem | None") -> bool:
         def snapshot(item: TodoItem):
             return (
-                item.title, item.status, item.focused, item.necessity, item.lightweight,
+                item.goal, item.status, item.focused, item.necessity, item.lightweight,
                 item.body_end - item.line_index,
                 item.necessity_index - item.line_index if item.necessity_index is not None else None,
                 tuple((step.text, step.done, step.waiting, step.line_index - item.line_index) for step in item.steps),
             )
 
         return other is not None and snapshot(self) == snapshot(other)
+
+    @property
+    def goal(self) -> Goal:
+        return Goal(self.title, self.quadrant, self.concern, self.budget_minutes)
+
+    @property
+    def quadrant_label(self) -> str:
+        return QUADRANT_LABELS.get(self.quadrant, "")
 
     @property
     def waiting_steps(self) -> tuple[FocusStep, ...]:
@@ -92,7 +117,8 @@ class FocusState:
 
     @property
     def lightweight_todos(self) -> tuple[TodoItem, ...]:
-        return tuple(item for item in self.open_todos if item.lightweight and not item.focused)
+        return tuple(item for item in self.open_todos if item.lightweight and not item.focused
+                     and item.quadrant != "explore")
 
     @property
     def current(self) -> TodoItem | None:
@@ -191,6 +217,54 @@ def _section(lines: list[tuple[int, str]], heading: str, end: int) -> tuple[int,
     return (start, end) if start is not None else None
 
 
+def read_concerns(settings: JournalSettings) -> tuple[Concern, ...]:
+    path = settings.concerns_file
+    if not settings.enabled or path is None:
+        return ()
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return ()
+    markdown, _, _ = _markdown_lines(lines)
+    content = [line.strip() for _, line in markdown if line.strip()]
+    concerns: dict[str, Concern] = {}
+    for index, line in enumerate(content):
+        bullet = LIST_RE.match(line)
+        heading = HEADING_RE.match(line)
+        if not bullet and (not heading or len(heading[1]) not in (2, 3)):
+            continue
+        if bullet:
+            parts = re.split(r"[：:]", line[bullet.end():], maxsplit=1)
+            name = parts[0].strip().removeprefix("**").removesuffix("**").strip()
+            detail = parts[1] if len(parts) == 2 else ""
+        elif heading and len(heading[1]) in (2, 3):
+            name = re.sub(r"[ \t]+#+$", "", heading[2]).strip()
+            next_line = content[index + 1] if index + 1 < len(content) else ""
+            detail = (next_line.removeprefix("> ").strip()
+                      if not (HEADING_RE.match(next_line) or LIST_RE.match(next_line)
+                              or FENCE_RE.match(next_line) or next_line.startswith("<!--")) else "")
+        if name and name not in ("长期关切", "我的长期关切"):
+            concerns.setdefault(name, Concern(name, detail.strip()))
+    return tuple(concerns.values())
+
+
+def ensure_concerns_file(settings: JournalSettings) -> Path | None:
+    path = settings.concerns_file
+    if not settings.enabled or path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as file:
+            file.write("# 长期关切\n\n写下接下来几个月仍然重要的事，每条配一句说明。\n\n"
+                       "```markdown\n- **关切名称**：想推进到什么程度\n```\n")
+    except FileExistsError:
+        return path if path.is_file() else None
+    except OSError as exc:
+        log.warning("创建长期关切失败 | %s", exc)
+        return None
+    return path
+
+
 def _insert_under_section(existing: str, section_heading: str, entry: str, *, task: bool = False) -> str:
     heading = section_heading.strip()
     newline = "\r\n" if "\r\n" in existing else "\n"
@@ -199,7 +273,8 @@ def _insert_under_section(existing: str, section_heading: str, entry: str, *, ta
     section = _section(markdown, heading, end)
     adjacent = False
     insert_at = end
-    entry = f"{heading}\n\n{entry}" if section is None else entry
+    if section is None:
+        entry = f"{heading}\n\n{entry}" if entry else heading
     if section is not None:
         start, insert_at = section
         if task:
@@ -292,6 +367,41 @@ def _todo_end(lines: list[str], index: int, end: int) -> int:
     return offset
 
 
+def _parse_todo_meta(text: str) -> tuple[Goal, bool]:
+    quadrant = concern = ""
+    budget = None
+
+    def extract(match: re.Match[str]) -> str:
+        nonlocal quadrant, concern, budget
+        if match["quadrant"]:
+            quadrant = QUADRANT_TAGS[match["quadrant"]]
+        if match["concern"]:
+            concern = unquote(match["concern"])
+        if match["budget"]:
+            value = parse_budget(match["budget"])
+            if value is None:
+                return match[0]
+            budget = value
+        return ""
+
+    title, light = LIGHTWEIGHT_TAG.subn("", GOAL_TAG.sub(extract, text).rstrip())
+    return Goal(title.strip(), quadrant, concern, budget), bool(light)
+
+
+def _todo_text(goal: Goal, lightweight: bool) -> str:
+    tags = [goal.title]
+    if goal.quadrant in QUADRANT_LABELS:
+        tags.append(f"#{QUADRANT_LABELS[goal.quadrant]}")
+    if goal.budget_minutes is not None and goal.budget_minutes > 0:
+        tags.append(f"@{goal.budget_minutes}m")
+    if goal.concern.strip():
+        name = " ".join(goal.concern.split()).replace("%", "%25").replace(" ", "%20")
+        tags.append(f"^{name}")
+    if lightweight:
+        tags.append("#轻")
+    return " ".join(tags)
+
+
 def _todo_items(lines: list[str], heading: str) -> tuple[TodoItem, ...]:
     markdown, last, open_list_fences = _markdown_lines(lines)
     section = _section(markdown, heading.strip(), last)
@@ -306,7 +416,7 @@ def _todo_items(lines: list[str], heading: str) -> tuple[TodoItem, ...]:
             continue
         raw = match[3] or ""
         prefix = FOCUS_PREFIX.match(raw)
-        title, lightweight = LIGHTWEIGHT_TAG.subn("", FOCUS_PREFIX.sub("", raw).strip())
+        goal, lightweight = _parse_todo_meta(FOCUS_PREFIX.sub("", raw).strip())
         necessity = ""
         necessity_index = None
         steps = []
@@ -326,8 +436,8 @@ def _todo_items(lines: list[str], heading: str) -> tuple[TodoItem, ...]:
                 necessity, necessity_index = detail[2].strip(), child_index
         # Insert before the children of a malformed fence so its code stays with its original list item.
         body_end = index + 1 if index in open_list_fences else _todo_end(lines, index, boundary)
-        items.append(TodoItem(title, match[2], bool(prefix), index, body_end,
-                              necessity, necessity_index, tuple(steps), bool(lightweight)))
+        items.append(TodoItem(goal.title, match[2], bool(prefix), index, body_end, necessity, necessity_index,
+                              tuple(steps), lightweight, goal.quadrant, goal.budget_minutes, goal.concern))
     return tuple(items)
 
 
@@ -398,12 +508,16 @@ def set_focus(settings: JournalSettings, line_index: int, when: datetime | None 
 
 
 def append_todo(settings: JournalSettings, text: str, when: datetime | None = None, *,
-                set_as_focus: bool = False, lightweight: bool = False) -> Path | None:
+                set_as_focus: bool = False, lightweight: bool = False, quadrant: str | None = None,
+                budget_minutes: int | None = None, concern: str | None = None) -> Path | None:
     now = when or datetime.now()
     path = daily_note_path(settings, now)
-    clean, tagged = LIGHTWEIGHT_TAG.subn("", FOCUS_PREFIX.sub("", " ".join(text.split())))
-    if path is None or not clean:
+    goal, tagged = _parse_todo_meta(FOCUS_PREFIX.sub("", " ".join(text.split())))
+    if path is None or not goal.title:
         return None
+    content = _todo_text(Goal(goal.title, goal.quadrant if quadrant is None else quadrant,
+                              goal.concern if concern is None else concern,
+                              goal.budget_minutes if budget_minutes is None else budget_minutes), lightweight or tagged)
 
     def edit(existing: str) -> str:
         lines = existing.splitlines(keepends=True)
@@ -411,8 +525,7 @@ def append_todo(settings: JournalSettings, text: str, when: datetime | None = No
         current = state.current
         _mark_focus(lines, state.items, current.line_index if current is not None and not set_as_focus else None)
         marker = "🎯 " if set_as_focus else ""
-        tag = " #轻" if lightweight or tagged else ""
-        return _insert_under_section("".join(lines), settings.todo_heading, f"- [ ] {marker}{clean}{tag}", task=True)
+        return _insert_under_section("".join(lines), settings.todo_heading, f"- [ ] {marker}{content}", task=True)
 
     return _write(path, edit, create=True)
 
@@ -456,10 +569,37 @@ def _set_tag(lines: list[str], index: int, tag: re.Pattern[str], suffix: str) ->
     lines[index] = original[:start] + tag.sub("", text) + suffix + original[start + len(text):]
 
 
+def _set_todo_meta(lines: list[str], item: TodoItem, *, quadrant: str | None = None,
+                   budget_minutes: int | None | EllipsisType = ..., concern: str | None = None,
+                   lightweight: bool | None = None) -> None:
+    index = item.line_index
+    original = lines[index]
+    visible = original.lstrip("\ufeff")
+    match = TODO_RE.match(visible)
+    text = match[3].rstrip(" \t")
+    prefix = FOCUS_PREFIX.match(text)
+    start = match.start(3) + len(original) - len(visible)
+    goal = Goal(item.title, item.quadrant if quadrant is None else quadrant, item.concern if concern is None else concern,
+                item.budget_minutes if budget_minutes is ... else budget_minutes)
+    content = _todo_text(goal, item.lightweight if lightweight is None else lightweight)
+    lines[index] = original[:start] + (prefix[0] if prefix else "") + content + original[start + len(text):]
+
+
+def update_todo_meta(settings: JournalSettings, line_index: int, when: datetime | None = None, *,
+                     expected: TodoItem | None = None, quadrant: str | None = None,
+                     budget_minutes: int | None | EllipsisType = ..., concern: str | None = None,
+                     clear_focus: bool = False) -> Path | None:
+    def edit(lines: list[str], item: TodoItem) -> bool:
+        _set_todo_meta(lines, item, quadrant=quadrant, budget_minutes=budget_minutes, concern=concern)
+        return True
+
+    return _edit_open_todo(settings, when, expected, edit, line_index=line_index, clear=clear_focus)
+
+
 def toggle_todo_lightweight(settings: JournalSettings, line_index: int, when: datetime | None = None, *,
                             expected: TodoItem | None = None) -> Path | None:
     def edit(lines: list[str], item: TodoItem) -> bool:
-        _set_tag(lines, item.line_index, LIGHTWEIGHT_TAG, "" if item.lightweight else " #轻")
+        _set_todo_meta(lines, item, lightweight=not item.lightweight)
         return True
 
     return _edit_open_todo(settings, when, expected, edit, line_index=line_index)
@@ -580,12 +720,16 @@ def append_focus_steps(settings: JournalSettings, steps: list[str] | tuple[str, 
 
 
 def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reason: str, steps: list[str] | tuple[str, ...],
-                         when: datetime | None = None, expected: TodoItem | None = None) -> Path | None:
+                         when: datetime | None = None, expected: TodoItem | None = None, quadrant: str | None = None,
+                         budget_minutes: int | None | EllipsisType = ..., concern: str | None = None,
+                         clear_focus: bool = False) -> Path | None:
     detail = " ".join(f"{verdict_label} — {reason}".split())
 
     def edit(lines: list[str], current: TodoItem) -> bool:
         index = current.line_index
         newline = _todo_newline(lines, index)
+        if current.goal != Goal(current.title) or quadrant is not None or budget_minutes is not ... or concern is not None:
+            _set_todo_meta(lines, current, quadrant=quadrant, budget_minutes=budget_minutes, concern=concern)
         indent = "  "
         if current.necessity_index is not None:
             detail_index = current.necessity_index
@@ -602,7 +746,7 @@ def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reaso
             lines.insert(index + 1, f"{indent}- 必要性：{detail}{newline}")
         return True
 
-    return _edit_open_todo(settings, when, expected, edit)
+    return _edit_open_todo(settings, when, expected, edit, clear=clear_focus)
 
 
 def _topic_summary(trace: list[dict[str, str | float]]) -> tuple[str, str]:
@@ -637,6 +781,74 @@ def append_browse_note(settings: JournalSettings, *, action: str, trace: list[di
     return _append(path, settings, now, "\n".join(lines))
 
 
+def upsert_time_flow_summary(settings: JournalSettings, body_markdown: str, when: datetime | None = None) -> Path | None:
+    path = daily_note_path(settings, when)
+    if path is None:
+        return None
+    heading = settings.flow_heading.strip()
+    body = "\n".join(body_markdown.splitlines()).strip("\n")
+
+    def edit(existing: str) -> str:
+        if existing == "\ufeff":
+            return existing + _insert_under_section("", heading, body)
+        newline = "\r\n" if "\r\n" in existing else "\n"
+        lines = existing.splitlines(keepends=True)
+        markdown, end, _ = _markdown_lines(lines)
+        section = _section(markdown, heading, end)
+        if section is None:
+            return _insert_under_section(existing, heading, body)
+        start, end = section
+        tail = end
+        while tail > start + 1 and not lines[tail - 1].strip():
+            tail -= 1
+        prefix = "".join(lines[:start + 1])
+        suffix = "".join(lines[tail if tail > start + 1 else end:])
+        if not prefix.endswith(("\n", "\r")):
+            prefix += newline
+        if (tail == end or tail == start + 1) and end < len(lines):
+            suffix = newline + suffix
+        formatted = newline + body.replace("\n", newline) + newline if body else ""
+        return prefix + formatted + suffix
+
+    return _write(path, edit, create=True)
+
+
+def append_exploration_note(settings: JournalSettings, *, title: str, started_at: float, ended_at: float,
+                            budget_minutes: int, overruns: int, conclusion: str, concern: str = "") -> Path | None:
+    now = datetime.fromtimestamp(ended_at)
+    path = daily_note_path(settings, now)
+    if path is None:
+        return None
+    level = min(6, _heading_level(settings.section_heading) + 1)
+    lines = [f"{'#' * level} {now:%H:%M} · 限时探索 · {' '.join(title.split())}",
+             f"- 用时 {(ended_at - started_at) / 60:.1f} / {budget_minutes} 分钟 · "
+             f"超时续期 {overruns} 次 · 0 积分"]
+    if concern:
+        lines.extend(_format_answer_lines("关联关切", concern))
+    if conclusion.strip():
+        lines.extend(_format_answer_lines("结论", conclusion))
+    return _append(path, settings, now, "\n".join(lines))
+
+
+def append_pseudo_work_correction(settings: JournalSettings, *, record_id: int, credited_seconds: float,
+                                  reward_cents: int, reward_unit: str, when: datetime | None = None) -> Path | None:
+    path = daily_note_path(settings, when)
+    if path is None:
+        return None
+    level = min(6, _heading_level(settings.section_heading) + 1)
+    heading = f"{'#' * level} 伪工作更正 #{record_id}"
+    entry = (f"{heading}\n- 已按正常工时恢复 {credited_seconds / 60:.2f} 分钟，"
+             f"奖励 {amount_text(reward_cents)} {reward_unit}。")
+
+    def edit(existing: str) -> str:
+        markdown, end, _ = _markdown_lines(existing.splitlines(keepends=True))
+        if _section(markdown, heading, end) is not None:
+            return existing
+        return _insert_under_section(existing, settings.section_heading, entry)
+
+    return _write(path, edit, create=True)
+
+
 def append_entry(
     settings: JournalSettings,
     *,
@@ -652,10 +864,11 @@ def append_entry(
     reward_unit: str = "",
     status_label: str = "",
     focus_summary: str = "",
+    goal_attribution: str = "",
 ) -> Path | None:
     if not settings.enabled or settings.directory is None:
         return None
-    if not any(answer.strip() for answer in answers):
+    if not goal_attribution.strip() and not any(answer.strip() for answer in answers):
         return None
     now = datetime.fromtimestamp(ended_at) if ended_at else datetime.now()
     note_path = daily_note_path(settings, now)
@@ -678,6 +891,8 @@ def append_entry(
         entry_lines.append(f"- **主题**：{topics_text}")
     if focus_summary.strip():
         entry_lines.append(f"- **聚焦目标**：{' '.join(focus_summary.split())}")
+    if goal_attribution.strip():
+        entry_lines.extend(_format_answer_lines("目标归属", goal_attribution))
 
     multi = len(questions) > 1
     for idx, (question, answer) in enumerate(zip(questions, answers), start=1):

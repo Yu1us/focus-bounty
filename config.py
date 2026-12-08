@@ -149,6 +149,12 @@ class JournalSettings:
     filename_format: str = "%Y-%m-%d.md"
     section_heading: str = "## 工作复盘"
     todo_heading: str = "## 今日待办"
+    concerns_file: Path | None = None
+    flow_heading: str = "## 时间流向"
+
+    def __post_init__(self) -> None:
+        if self.enabled and self.directory is not None and self.concerns_file is None:
+            object.__setattr__(self, "concerns_file", self.directory / "长期关切.md")
 
 
 @dataclass(frozen=True)
@@ -361,7 +367,14 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         j_fmt = string(raw_journal, "filename_format") if "filename_format" in raw_journal else "%Y-%m-%d.md"
         j_heading = string(raw_journal, "section_heading") if "section_heading" in raw_journal else "## 工作复盘"
         todo_heading = string(raw_journal, "todo_heading") if "todo_heading" in raw_journal else journal.todo_heading
-        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading, todo_heading)
+        raw_concerns = (string(raw_journal, "concerns_file", empty=True)
+                        if raw_journal.get("concerns_file") is not None else "")
+        concerns = None
+        if raw_concerns:
+            base = j_dir if j_dir is not None and not re.search(r"[/\\]", raw_concerns) else path.parent
+            concerns = (base / raw_concerns).resolve()
+        flow = string(raw_journal, "flow_heading") if "flow_heading" in raw_journal else journal.flow_heading
+        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading, todo_heading, concerns, flow)
     panel = object_value(data.get("panel", {}), "panel")
     hotkey = panel.get("hotkey", DEFAULT_PANEL_HOTKEY)
     if not isinstance(hotkey, str):
