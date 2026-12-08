@@ -15,7 +15,7 @@ from urllib.parse import unquote
 import main
 from aw_tracker import AWError, AWTracker, Context, Event, Snapshot, Span, merged_afk_gaps
 from config import JournalSettings, ROOT, load_config
-from focus import find_long_away_split
+from focus import build_block, find_long_away_split
 from ledger import Ledger
 from llm_client import LLMClient
 from ui_popup import Desktop
@@ -57,8 +57,33 @@ class LongAwayConfigTests(unittest.TestCase):
                     self.load()
                 self.data["triggers"][field] = 45
 
+    def test_distraction_ignore_timeout_defaults_and_range(self):
+        triggers = self.data["triggers"]
+        self.assertEqual(self.load().triggers.distraction_ignore_seconds, 90.0)
+        del triggers["distraction_ignore_seconds"]
+        self.assertEqual(self.load().triggers.distraction_ignore_seconds, 90.0)
+        for value, expected in ((None, 90.0), (0, 0.0), (72.5, 72.5), (1800, 1800.0)):
+            with self.subTest(value=value):
+                triggers["distraction_ignore_seconds"] = value
+                self.assertEqual(self.load().triggers.distraction_ignore_seconds, expected)
+        for value in (-1, 1800.01, True, "90"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "distraction_ignore_seconds"):
+                triggers["distraction_ignore_seconds"] = value
+                self.load()
+
 
 class LongAwayDetectionTests(unittest.TestCase):
+    def test_afk_merge_respects_duration_and_work_overlap(self):
+        for gap, spans, merge in ((0, None, True), (10, None, True), (10, [Span(100, 110, WORK)], True),
+                                  (11, None, False), (59, [], True), (60, [], False),
+                                  (44, [Span(143, 150, WORK)], False),
+                                  (44, [Span(80, 100, WORK), Span(144, 150, WORK)], True)):
+            with self.subTest(gap=gap, spans=spans):
+                afk = [Event(0, 100, {"status": "afk"}), Event(100, 100 + gap, {"status": "not-afk"}),
+                       Event(100 + gap, 250, {"status": "afk"})]
+                expected = [(0, 250)] if merge else [(0, 100), (100 + gap, 250)]
+                self.assertEqual(merged_afk_gaps(afk, 1, spans), expected)
+
     def test_merged_afk_gaps_and_find_split_preserves_post_break_work(self):
         anchor = datetime(2026, 12, 7, 10, 29, 15).timestamp()
         pre_end = datetime(2026, 12, 7, 11, 11, 42).timestamp()
@@ -244,6 +269,20 @@ class LongAwayAndHardeningAppTests(unittest.TestCase):
         self.assertEqual((row["trigger_type"], row["status"]), ("long_away", "fallback"))
         self.assertAlmostEqual(row["raw_seconds"], 2400.0, places=1)
         self.assertAlmostEqual(row["credited_seconds"], 2400.0 * self.app.settings.scoring.fallback_ratio, places=1)
+
+    def test_long_away_split_replaces_followup_after_unobserved_afk(self):
+        snap = self._lunch_snapshot()
+        self.now = snap.afk_gaps[0][0] - 30
+        block = build_block(snap.work[:1])
+        quiz = main.Quiz("分心拉回", block.trace, recall=main.Recall("distraction", block))
+        self.app._start_distraction_followup(quiz, "核对日志", is_user_step=True)
+        self.now = snap.now
+
+        self.app._observe(snap)
+
+        self.assertIsNone(self.app.followup)
+        self.assertTrue(self.app.long_away_open)
+        self.assertEqual(len(self.app.ui.long_away_prompts), 1)
 
     def test_long_away_review_settles_only_pre_break_and_dismiss_does_not_repeat(self):
         snap = self._lunch_snapshot(pre_seconds=1894, post_seconds=180)

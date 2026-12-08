@@ -88,6 +88,7 @@ class Triggers:
     followup_max_count: int = 3
     long_away_split_seconds: float = 2700.0
     long_away_min_seconds: float = 300.0
+    distraction_ignore_seconds: float = 90.0
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,12 @@ class BonusPreset:
 
 
 @dataclass(frozen=True)
+class RateMultiplier:
+    name: str
+    multiplier: Decimal
+
+
+@dataclass(frozen=True)
 class JournalSettings:
     enabled: bool = False
     directory: Path | None = None
@@ -188,6 +195,8 @@ class Settings:
     browse_guard: BrowseGuardSettings = BrowseGuardSettings()
     panel: PanelSettings = PanelSettings()
     motivation: MotivationSettings = MotivationSettings()
+    reward_points_per_yuan: Decimal | None = None
+    reward_rate_multipliers: tuple[RateMultiplier, ...] = ()
 
 
 def object_value(value: object, key: str) -> dict[str, object]:
@@ -323,6 +332,8 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         if "distraction_followup_seconds" in triggers and triggers["distraction_followup_seconds"] is not None
         else 150.0
     )
+    distraction_ignore = (number(triggers, "distraction_ignore_seconds", 0, 1800)
+                          if triggers.get("distraction_ignore_seconds") is not None else 90.0)
     followup_max_count = (
         integer(triggers, "distraction_followup_max", 0, 10)
         if "distraction_followup_max" in triggers and triggers["distraction_followup_max"] is not None
@@ -348,6 +359,24 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
     if partial >= passing:
         raise ValueError("partial_score 必须小于 pass_score")
     reward = object_value(data["reward"], "reward")
+    points_per_yuan = (
+        Decimal(str(number(reward, "points_per_yuan", 0.01, 1_000_000)))
+        if reward.get("points_per_yuan") is not None else None
+    )
+    if points_per_yuan is not None and points_per_yuan.quantize(Decimal("0.01")) != points_per_yuan:
+        raise ValueError("reward.points_per_yuan 最多两位小数")
+    raw_multipliers = reward.get("rate_multipliers", [])
+    if not isinstance(raw_multipliers, list):
+        raise ValueError("reward.rate_multipliers 必须是数组")
+    multipliers = []
+    for item in raw_multipliers:
+        entry = object_value(item, "reward.rate_multipliers")
+        if not {"name", "multiplier"} <= entry.keys():
+            raise ValueError("reward.rate_multipliers[] 必须包含 name 和 multiplier")
+        multiplier = Decimal(str(number(entry, "multiplier", 0.01, 100)))
+        if multiplier.quantize(Decimal("0.01")) != multiplier:
+            raise ValueError("reward.rate_multipliers[].multiplier 最多两位小数")
+        multipliers.append(RateMultiplier(string(entry, "name"), multiplier))
     raw_presets = reward.get("presets", [])
     if not isinstance(raw_presets, list):
         raise ValueError("reward.presets 必须是数组")
@@ -410,7 +439,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
                  penalty, number(triggers, "recall_penalty_value", 0, 1 if penalty == "ratio" else 1440),
                  max_away_recall, day_start_hour, day_rollover_min,
                  warmup_seconds, followup_seconds, followup_max_count,
-                 long_away_split, long_away_min),
+                 long_away_split, long_away_min, distraction_ignore),
         LLMSettings(protocol, endpoint(llm), header(llm, "api_key") or os.getenv("KIMI_API_KEY", ""),
                     string(llm, "model"), number(llm, "timeout", 0.1, 600),
                     header(llm, "user_agent") if "user_agent" in llm else "",
@@ -430,4 +459,6 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         MotivationSettings(motivation["enabled"], number(motivation, "min_away_minutes", 0.01, 1440),
                            integer(motivation, "max_prompts_per_day", 1, 1440),
                            number(motivation, "queue_timeout_minutes", 0.01, 1440)),
+        reward_points_per_yuan=points_per_yuan,
+        reward_rate_multipliers=tuple(multipliers),
     )

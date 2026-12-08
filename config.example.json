@@ -69,6 +69,7 @@
     "long_away_split_minutes": 45,
     "long_away_min_minutes": 5,
     "warmup_minutes": 3,
+    "distraction_ignore_seconds": 90,
     "distraction_followup_seconds": 150,
     "distraction_followup_max": 3
   },

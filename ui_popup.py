@@ -1,10 +1,10 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from ctypes import WinDLL, byref, c_long
 from ctypes import wintypes as w
 from dataclasses import dataclass, replace
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, InvalidOperation, ROUND_HALF_UP
 import logging
 from queue import SimpleQueue
 import sqlite3
@@ -727,7 +727,8 @@ class Desktop:
     def redeem_dialog(self, title: str, balance_cents: int, unit: str,
                       presets: list[tuple[str, Decimal]], *, allow_overdraft: bool = False,
                       is_bonus: bool = False, default_note: str = "",
-                      minutes_rate: Decimal | None = None) -> tuple[str, str] | None:
+                      minutes_rate: Decimal | None = None, currency_rate: Decimal | None = None,
+                      rate_multipliers: Sequence[tuple[str, Decimal]] = ()) -> tuple[str, str] | None:
         result = None
         with self._modal_dialog(title, body_bg=PANEL_BG) as (window, header, body, footer, wrap):
             balance = Decimal(balance_cents) / 100
@@ -791,14 +792,15 @@ class Desktop:
             form = tk.Frame(body, bg=PANEL_CARD, padx=12, pady=6)
             form.pack(fill="x")
             form.columnconfigure(1, weight=1)
-            min_entry = None
+            conversion_entry = None
+            amount_row = 1
 
             if not is_bonus and allow_overdraft and minutes_rate is not None and minutes_rate > 0:
                 minutes_var = tk.StringVar()
                 tk.Label(form, text="超刷分钟：", bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
                     row=0, column=0, sticky="w", pady=4, padx=(0, 8))
-                min_entry = ttk.Entry(form, textvariable=minutes_var, width=16, font=PANEL_FONT)
-                min_entry.grid(row=0, column=1, sticky="ew", pady=4, ipady=3)
+                conversion_entry = ttk.Entry(form, textvariable=minutes_var, width=16, font=PANEL_FONT)
+                conversion_entry.grid(row=0, column=1, sticky="ew", pady=4, ipady=3)
                 tk.Label(form, text=f"（{minutes_rate:g} {unit}/小时）", bg=PANEL_CARD, fg=PANEL_MUTED, font=PANEL_FONT).grid(
                     row=0, column=2, sticky="w", padx=(6, 0))
 
@@ -816,16 +818,81 @@ class Desktop:
 
                 minutes_var.trace_add("write", on_minutes)
 
+            if not is_bonus and not allow_overdraft and currency_rate is not None and currency_rate > 0:
+                yuan_var = tk.StringVar()
+                tk.Label(form, text="实付金额（¥）：", bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
+                    row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+                yuan_entry = ttk.Entry(form, textvariable=yuan_var, width=16, font=PANEL_FONT)
+                yuan_entry.grid(row=0, column=1, sticky="ew", pady=4, ipady=3)
+                conversion_entry = yuan_entry
+                rate_hint = tk.Label(form, bg=PANEL_CARD, fg=PANEL_MUTED, font=PANEL_FONT)
+                rate_hint.grid(row=0, column=2, sticky="w", padx=(6, 0))
+
+                active_index = 0
+                last_auto_note = ""
+                rate_labels = [f"{name} {format(multiplier, '.2f').removesuffix('0')}x"
+                               for name, multiplier in rate_multipliers]
+                rate_buttons = []
+
+                def on_yuan(*_) -> None:
+                    nonlocal last_auto_note
+                    multiplier = rate_multipliers[active_index][1] if rate_multipliers else Decimal(1)
+                    rate_hint.configure(text=f"（{(currency_rate * multiplier).normalize():f} {unit}/元）")
+                    try:
+                        yuan = Decimal(yuan_var.get().strip())
+                        if not yuan.is_finite() or yuan <= 0:
+                            return
+                        calc = (yuan * currency_rate * multiplier).quantize(Decimal("0.01"), ROUND_HALF_UP)
+                    except DecimalException:
+                        return
+                    if calc <= 0:
+                        return
+                    amount_var.set(f"{calc.normalize():f}")
+                    current_note = note_var.get().strip()
+                    if not current_note or current_note == last_auto_note:
+                        category = f"（{rate_labels[active_index]}）" if rate_labels else ""
+                        last_auto_note = f"消费 ¥{yuan.normalize():f}{category}"
+                        note_var.set(last_auto_note)
+
+                def select_rate(index: int) -> None:
+                    nonlocal active_index
+                    active_index = index
+                    for position, (shell, button) in enumerate(rate_buttons):
+                        selected = position == active_index
+                        border = PANEL_GREEN if selected else PANEL_BORDER
+                        foreground = PANEL_CARD if selected else PANEL_GREEN
+                        shell.configure(bg=border)
+                        button.configure(bg=PANEL_GREEN if selected else PANEL_CARD, fg=foreground,
+                                         activebackground=PANEL_GREEN_HOVER if selected else PANEL_TINT_HOVER,
+                                         activeforeground=foreground, highlightbackground=border)
+                    on_yuan()
+
+                if rate_labels:
+                    amount_row = 2
+                    tk.Label(form, text="品类倍率：", bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
+                        row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+                    choices = tk.Frame(form, bg=PANEL_CARD)
+                    choices.grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
+                    for index, label in enumerate(rate_labels):
+                        shell, button = _framed_button(
+                            choices, label, lambda index=index: select_rate(index),
+                            font=(PANEL_FONT[0], 9), padx=6, pady=2, active=lambda index=index: index == active_index,
+                        )
+                        shell.pack(side="left", padx=(0, 4))
+                        rate_buttons.append((shell, button))
+                select_rate(0)
+                yuan_var.trace_add("write", on_yuan)
+
             amount_label = f"增加{unit}：" if is_bonus else f"扣减{unit}："
             tk.Label(form, text=amount_label, bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
-                row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+                row=amount_row, column=0, sticky="w", pady=4, padx=(0, 8))
             amount_entry = ttk.Entry(form, textvariable=amount_var, width=24, font=PANEL_FONT)
-            amount_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=4, ipady=3)
+            amount_entry.grid(row=amount_row, column=1, columnspan=2, sticky="ew", pady=4, ipady=3)
 
             tk.Label(form, text="说明备注：", bg=PANEL_CARD, fg=PANEL_GREEN, font=PANEL_FONT).grid(
-                row=2, column=0, sticky="w", pady=4, padx=(0, 8))
+                row=amount_row + 1, column=0, sticky="w", pady=4, padx=(0, 8))
             ttk.Entry(form, textvariable=note_var, width=24, font=PANEL_FONT).grid(
-                row=2, column=1, columnspan=2, sticky="ew", pady=4, ipady=3)
+                row=amount_row + 1, column=1, columnspan=2, sticky="ew", pady=4, ipady=3)
 
             def submit() -> None:
                 validate_and_close(amount_var.get(), note_var.get())
@@ -833,7 +900,7 @@ class Desktop:
             action_text = "确认加分" if is_bonus else "确认补扣" if allow_overdraft else "确认兑换"
             _dialog_button(footer, action_text, submit, primary=True).pack(side="right")
             _dialog_button(footer, "取消", window.destroy).pack(side="right", padx=(0, 8))
-            self._wait_dialog(window, body, min_entry or amount_entry, submit, min_body_width=wrap)
+            self._wait_dialog(window, body, conversion_entry or amount_entry, submit, min_body_width=wrap)
         return result
 
     def close_panel(self) -> bool:
@@ -2694,9 +2761,11 @@ class Desktop:
             window.destroy()
 
     def show_motivation_moment(
-        self, *, away_range: str, away_minutes: float, submit: Callable[[str], None], dismiss: Callable[[], None],
+        self, *, submit: Callable[[str], None], dismiss: Callable[[], None], away_range: str = "",
+        away_minutes: float | None = None, when: datetime | None = None,
     ) -> Callable[[MotivationFollowup, Callable[[tuple[str, ...], str], None]], None]:
-        title = "欢迎回来 · 启动记录"
+        away = f"{away_range}，约 {away_minutes:.0f} 分钟" if away_range and away_minutes is not None else ""
+        title = "欢迎回来 · 启动记录" if away else "启动记录"
         window = tk.Toplevel(self.root)
         self._motivation_window = window
         window.withdraw()
@@ -2708,7 +2777,7 @@ class Desktop:
         header.pack(fill="x", pady=(0, 10))
         tk.Label(header, text=title, bg=PANEL_GREEN, fg=PANEL_CARD, font=(PANEL_FONT[0], 11, "bold"),
                  anchor="w").pack(fill="x")
-        tk.Label(panel, text=f"{away_range}，约 {away_minutes:.0f} 分钟", bg=PANEL_BG, fg=PANEL_MUTED,
+        tk.Label(panel, text=away or f"{when or datetime.now():%H:%M} · 手动记录", bg=PANEL_BG, fg=PANEL_MUTED,
                  font=PANEL_FONT, anchor="w").pack(fill="x", pady=(0, 8))
         body = tk.Frame(panel, bg=PANEL_CARD, padx=14, pady=12,
                         highlightthickness=1, highlightbackground=PANEL_BORDER)

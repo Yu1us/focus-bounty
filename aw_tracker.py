@@ -68,6 +68,7 @@ BROWSER_TITLES = (
     "Google Chrome", "Chromium", "Microsoft Edge", "Mozilla Firefox", "Firefox",
     "Brave", "Opera", "Opera GX", "Vivaldi", "Zen", "Zen Browser", "Floorp",
 )
+AFK_GLITCH_SECONDS = 10
 
 
 def domain_matches(host: str, domain: str) -> bool:
@@ -173,28 +174,35 @@ def active_spans(spans: list[Span], afk: list[Event], anchor: float, kind: str) 
     return result
 
 
-def merged_afk_gaps(afk: list[Event], min_duration: float) -> list[tuple[float, float]]:
-    if min_duration <= 0:
-        return []
+def _merged_afk_intervals(afk: list[Event], spans: list[Span] | None) -> list[tuple[float, float]]:
+    work = [span for span in spans if span.context.kind == "work"] if spans is not None else []
     merged: list[tuple[float, float]] = []
     for event in afk:
         if event.data.get("status") != "afk" or event.end <= event.start:
             continue
-        if merged and event.start <= merged[-1][1] + 6:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], event.end))
-        else:
-            merged.append((event.start, event.end))
-    return [(start, end) for start, end in merged if end - start >= min_duration]
+        if merged:
+            start, end = merged[-1]
+            gap = event.start - end
+            merge = gap <= AFK_GLITCH_SECONDS
+            if not merge and gap < 60 and spans is not None:
+                index = bisect_right(work, end, key=lambda span: span.end)
+                merge = index == len(work) or work[index].start >= event.start
+            if merge:
+                merged[-1] = (start, max(end, event.end))
+                continue
+        merged.append((event.start, event.end))
+    return merged
 
 
-def _preceding_afk_start(events: list[Event], start: float) -> float:
-    for event in reversed(events):
-        if event.start >= start:
-            continue
-        if event.data.get("status") != "afk" or event.end < start - 6:
-            break
-        start = event.start
-    return start
+def merged_afk_gaps(afk: list[Event], min_duration: float, spans: list[Span] | None = None) -> list[tuple[float, float]]:
+    if min_duration <= 0:
+        return []
+    return [(start, end) for start, end in _merged_afk_intervals(afk, spans) if end - start >= min_duration]
+
+
+def _preceding_afk_start(events: list[Event], start: float, spans: list[Span] | None = None) -> float:
+    gaps = _merged_afk_intervals([event for event in events if event.start < start], spans)
+    return gaps[-1][0] if gaps and start <= gaps[-1][1] + AFK_GLITCH_SECONDS else start
 
 
 def distraction_start(spans: list[Span], since: float, *, web_only: bool = False) -> float:
@@ -248,7 +256,8 @@ class AWTracker:
         except (ValueError, TypeError, KeyError, OverflowError):
             raise AWError("ActivityWatch 返回了无法解析的事件") from None
 
-    def _recent_motivation_gap(self, bucket: str, events: list[Event], now: float) -> tuple[float, float] | None:
+    def _recent_motivation_gap(self, bucket: str, events: list[Event], now: float,
+                               spans: list[Span]) -> tuple[float, float] | None:
         motivation = self.settings.motivation
         journal = self.settings.journal
         returned = events[-1].start
@@ -258,8 +267,8 @@ class AWTracker:
 
         interval = self._last_motivation_interval
         if interval is None or interval[1] != returned:
-            start = _preceding_afk_start(events, returned)
-            if start == events[0].start:
+            start = _preceding_afk_start(events, returned, spans)
+            if start < returned and start - events[0].start <= AFK_GLITCH_SECONDS:
                 # ActivityWatch clips the first event at the query boundary. Read its predecessors without a start bound.
                 limit = 16
                 while True:
@@ -269,7 +278,7 @@ class AWTracker:
                         return None
                     boundary = start
                     start = _preceding_afk_start(previous, boundary)
-                    if len(previous) < limit or start == boundary or start != previous[0].start:
+                    if len(previous) < limit or start == boundary or start - previous[0].start > AFK_GLITCH_SECONDS:
                         break
             interval = self._last_motivation_interval = (start, returned)
         return interval if returned - interval[0] >= motivation.min_away_minutes * 60 else None
@@ -300,9 +309,11 @@ class AWTracker:
 
         spans = contexts(bounded(raw_windows, lookback, now),
                          {key: bounded(events, lookback, now) for key, events in web.items()}, rules)
-        afk_spans = bounded(raw_afk, lookback, now)
-        afk_gaps = ([] if guard_only
-                    else merged_afk_gaps(afk_spans, triggers.long_away_split_seconds))
+        # A zero-duration heartbeat can share a timestamp with the AFK event it would truncate.
+        afk_spans = bounded([event for event in raw_afk if event.end > event.start], lookback, now)
+        gap_threshold = min(seconds for seconds in (triggers.away_seconds, triggers.long_away_split_seconds,
+                                                    triggers.max_away_recall_seconds) if seconds > 0)
+        afk_gaps = [] if guard_only else merged_afk_gaps(afk_spans, gap_threshold, spans)
         work = [] if guard_only else active_spans(spans, afk_spans, anchor, "work")
         leisure_events = active_spans(spans, afk_spans, recent_start, "leisure")
         distraction_trace = [
@@ -316,7 +327,7 @@ class AWTracker:
         afk = raw_afk[-1]
         active = (afk.data.get("status") == "not-afk"
                   and now - afk.end <= self.settings.aw.afk_timeout_seconds + 5)
-        motivation_gap = self._recent_motivation_gap(afk_id, raw_afk, now) if active and not guard_only else None
+        motivation_gap = self._recent_motivation_gap(afk_id, raw_afk, now, spans) if active and not guard_only else None
         if not raw_windows or now - raw_windows[-1].end > 6:
             return Snapshot(now, work, None, active and bool(raw_windows), False, bool(web), None,
                             distraction_trace=distraction_trace, leisure_events=leisure_events,

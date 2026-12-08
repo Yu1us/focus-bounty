@@ -2,6 +2,7 @@ from contextlib import closing
 from ctypes import WinDLL, WinError, c_void_p, get_last_error, wintypes as w
 from dataclasses import replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import cache
 import gc
 import json
@@ -19,7 +20,7 @@ from uuid import uuid4
 import pystray
 
 from aw_tracker import Context, Snapshot, Span
-from config import JournalSettings, PanelSettings, ROOT, load_config, parse_hotkey
+from config import JournalSettings, PanelSettings, ROOT, RateMultiplier, load_config, parse_hotkey
 from focus import build_block
 from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyListener
 from journal import append_todo, daily_note_path, read_focus_state, set_focus
@@ -27,6 +28,7 @@ from ledger import Ledger
 from llm_client import FocusAnalysis, FocusQuestion, Grade
 from main import App, Quiz, Recall
 from screen_capture import native
+from ui_popup import PANEL_CARD, PANEL_GREEN, PANEL_TINT
 
 
 EXAMPLE = ROOT / "config.example.json"
@@ -40,21 +42,21 @@ class PanelConfigTests(unittest.TestCase):
 
     def load(self):
         self.path.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
-        return load_config(self.path).panel
+        return load_config(self.path)
 
     def test_default_override_and_disable(self):
         default = PanelSettings("Ctrl+Alt+W")
-        self.assertEqual(self.load(), default)
+        self.assertEqual(self.load().panel, default)
         self.data.pop("panel")
-        self.assertEqual(self.load(), default)
+        self.assertEqual(self.load().panel, default)
         self.data["panel"] = {}
-        self.assertEqual(self.load(), default)
+        self.assertEqual(self.load().panel, default)
         self.data["panel"] = {"hotkey": " Control + Shift + F8 "}
-        self.assertEqual(self.load().binding, (0x0006, 0x77))
-        self.assertEqual(self.load().hotkey, "Control + Shift + F8")
+        self.assertEqual(self.load().panel.binding, (0x0006, 0x77))
+        self.assertEqual(self.load().panel.hotkey, "Control + Shift + F8")
         self.data["panel"] = {"hotkey": ""}
-        self.assertEqual(self.load().hotkey, "")
-        self.assertIsNone(self.load().binding)
+        self.assertEqual(self.load().panel.hotkey, "")
+        self.assertIsNone(self.load().panel.binding)
 
     def test_invalid_configuration(self):
         for value in (None, [], "Alt+W", {"hotkey": 42}, {"hotkey": None}, {"hotkey": "Alt+F13"}):
@@ -78,6 +80,45 @@ class PanelConfigTests(unittest.TestCase):
                          "Alt+F0", "Alt+F13", "Alt+F01", "Alt+中文", "Alt+AA", "Shift+shift+W", "Ctrl+Control+W"):
             with self.subTest(shortcut=shortcut), self.assertRaisesRegex(ValueError, "panel.hotkey"):
                 parse_hotkey(shortcut)
+
+    def test_reward_conversion_loads_decimal_settings(self):
+        self.data["reward"].update(points_per_yuan=5.23, rate_multipliers=[
+            {"name": " 吃喝 / 默认 ", "multiplier": 1.0},
+            {"name": "非饮食 / 体验", "multiplier": 0.85},
+        ])
+        settings = self.load()
+        self.assertEqual(settings.reward_points_per_yuan, Decimal("5.23"))
+        self.assertEqual(settings.reward_rate_multipliers, (
+            RateMultiplier("吃喝 / 默认", Decimal("1.0")),
+            RateMultiplier("非饮食 / 体验", Decimal("0.85")),
+        ))
+
+    def test_reward_conversion_settings_are_optional(self):
+        settings = self.load()
+        self.assertIsNone(settings.reward_points_per_yuan)
+        self.assertEqual(settings.reward_rate_multipliers, ())
+        self.data["reward"]["points_per_yuan"] = None
+        self.assertIsNone(self.load().reward_points_per_yuan)
+
+    def test_reward_conversion_rejects_invalid_points_per_yuan(self):
+        for value in (0, -1, 5.123, 1_000_001, "5", True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "points_per_yuan"):
+                self.data["reward"]["points_per_yuan"] = value
+                self.load()
+
+    def test_reward_conversion_rejects_invalid_multipliers(self):
+        for value, field in (
+            ({}, "rate_multipliers"), (None, "rate_multipliers"), ([1], "rate_multipliers"),
+            ([{"name": "默认"}], "multiplier"), ([{"multiplier": 1}], "name"),
+            ([{"name": "  ", "multiplier": 1}], "name"),
+            ([{"name": "默认", "multiplier": 0}], "multiplier"),
+            ([{"name": "默认", "multiplier": 0.875}], "multiplier"),
+            ([{"name": "默认", "multiplier": 101}], "multiplier"),
+            ([{"name": "默认", "multiplier": "1"}], "multiplier"),
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, field):
+                self.data["reward"]["rate_multipliers"] = value
+                self.load()
 
 
 class _AppTestCase(unittest.TestCase):
@@ -134,6 +175,7 @@ class _PanelUIStub:
         return next(item for item in state.open_todos if item != state.current)
 
     def show_followup(self, *, step_text, on_return, **kwargs):
+        self.quiz_open = True
         self.followups.append((step_text, on_return))
 
     def show_busy(self, *args, **kwargs):
@@ -390,6 +432,136 @@ class PanelAppLogicTests(_AppTestCase):
         self.assertTrue(self.app._is_paused())
         self.assertEqual(self.ui.notices[-1][0], "今日已收工")
 
+    def distraction_case(self, *, trigger="distraction", loading=False):
+        work = Context("Code.exe", "工作文件", "work")
+        page = Context("chrome.exe", "测试视频", "distraction")
+        spans = [Span(self.start - 600, self.start, work)]
+        block = build_block(spans)
+        recall = Recall(trigger, block, work_app=work.app, work_title=work.title)
+        questions = [] if loading else [dict(question="下一步做什么？", focus="工作文件", answer_criteria="具体行动")]
+        return Quiz("分心拉回", block.trace, recall=recall, questions=questions, show_loading=loading), Snapshot(
+            self.start, spans, page, True, False, True, None,
+        )
+
+    def test_distraction_quiz_times_out_on_distraction_and_books_one_skip(self):
+        triggers = replace(self.app.settings.triggers, distraction_ignore_seconds=60)
+        self.app.settings = replace(self.app.settings, triggers=triggers)
+        quiz, snapshot = self.distraction_case()
+        self.app._start_quiz(quiz)
+        self.assertTrue(self.ui.quiz_open)
+
+        self.app._observe(replace(snapshot, now=self.start + 100))
+        self.assertEqual(quiz.ignored_seconds, 30)
+        neutral = Context("WorkLedger.exe", "弹窗", "neutral")
+        for offset, state in enumerate((replace(snapshot, current=snapshot.work[0].context),
+                                        replace(snapshot, active=False), replace(snapshot, current=neutral)), 2):
+            self.app._observe(replace(state, now=self.start + offset * 100))
+            self.assertIs(self.app.quiz, quiz)
+            self.assertEqual(quiz.ignored_seconds, 30)
+
+        self.clock.return_value = self.start + 430
+        self.app._observe(replace(snapshot, now=self.start + 430))
+        self.assertIsNone(self.app.quiz)
+        self.assertFalse(self.ui.quiz_open)
+        self.assertIsNotNone(self.app.followup)
+        self.assertEqual(self.ledger.checkpoint().deduction, 300)
+        self.assertEqual(self.app.checkpoint.deduction, 300)
+        self.assertEqual(self.ui.notices, [("拉回验收", "已跳过。 本区块扣减 5.00 分钟。")])
+
+        self.app._observe(replace(snapshot, now=self.start + 440))
+        rows = self.ledger.db.execute("SELECT trigger_type, status, deduction_seconds FROM work WHERE kind='recall'")
+        self.assertEqual([tuple(row) for row in rows], [("distraction", "skipped", 300)])
+
+    def test_distraction_quiz_timer_starts_when_questions_are_shown(self):
+        self.app.settings = replace(self.app.settings, triggers=replace(self.app.settings.triggers,
+                                                                        distraction_ignore_seconds=30))
+        quiz, snapshot = self.distraction_case(loading=True)
+        self.app._start_quiz(quiz)
+        self.assertTrue(self.ui.quiz_open)
+        self.clock.return_value = self.start + 300
+        self.app._observe(replace(snapshot, now=self.start + 300))
+        self.assertIs(self.app.quiz, quiz)
+        self.assertEqual(quiz.ignored_seconds, 0)
+
+        self.run_action()
+        self.app._observe(replace(snapshot, now=self.start + 329))
+        self.assertIs(self.app.quiz, quiz)
+        self.clock.return_value = self.start + 330
+        self.app._observe(replace(snapshot, now=self.start + 330))
+        self.assertIsNone(self.app.quiz)
+        self.assertIsNotNone(self.app.followup)
+
+    def test_distraction_quiz_timeout_only_applies_when_enabled_and_unanswered(self):
+        for trigger, limit in (("distraction", 0), ("afk_return", 10), ("distraction", 10)):
+            with self.subTest(trigger=trigger, limit=limit):
+                quiz, snapshot = self.distraction_case(trigger=trigger)
+                triggers = replace(self.app.settings.triggers, distraction_ignore_seconds=limit)
+                self.app.settings = replace(self.app.settings, triggers=triggers)
+                self.app._start_quiz(quiz)
+                if trigger == "distraction" and limit:
+                    self.ui.answer_quiz(["核对日志"])  # The UI has submitted, with booking still queued.
+                self.app._observe(replace(snapshot, now=self.start + 600))
+                self.assertIs(self.app.quiz, quiz)
+                self.assertEqual(self.ledger.checkpoint().deduction, 0)
+                self.app._finish_quiz()
+        self.run_action()
+
+    def test_distraction_followup_resets_work_after_afk_threshold(self):
+        self.app.settings = replace(self.app.settings, poll_seconds=20)
+        quiz, snapshot = self.distraction_case()
+        self.app._start_distraction_followup(quiz, "核对日志", is_user_step=True)
+        fu = self.app.followup
+        working = replace(snapshot, current=snapshot.work[0].context)
+        self.app._observe(replace(working, now=self.start + 60))
+        self.assertEqual(fu.work_accum, 60)
+
+        self.app._observe(replace(working, now=self.start + 299, active=False))
+        self.assertEqual(fu.work_accum, 60)
+        self.app._observe(replace(working, now=self.start + 300, active=False))
+        self.assertEqual(fu.work_accum, 0)
+
+        for offset in (310, 370, 430):
+            self.app._observe(replace(working, now=self.start + offset))
+        self.assertIs(self.app.followup, fu)
+        self.assertEqual(fu.work_accum, 120)
+        self.app._observe(replace(working, now=self.start + 490))
+        self.assertIsNone(self.app.followup)
+
+    def test_distraction_followup_closes_open_card_during_long_afk(self):
+        triggers = replace(self.app.settings.triggers, followup_seconds=20)
+        self.app.settings = replace(self.app.settings, triggers=triggers)
+        quiz, snapshot = self.distraction_case()
+        self.app._start_distraction_followup(quiz, "核对日志", is_user_step=True)
+        self.app._observe(replace(snapshot, now=self.start + 20))
+        self.assertTrue(self.app.followup_open)
+        self.assertTrue(self.ui.quiz_open)
+
+        self.app._observe(replace(snapshot, now=self.start + 20 + triggers.long_away_split_seconds, active=False))
+        self.assertIsNone(self.app.followup)
+        self.assertFalse(self.app.followup_open)
+        self.assertFalse(self.ui.quiz_open)
+
+    def test_distraction_followup_honors_afk_history_with_split_disabled(self):
+        triggers = replace(self.app.settings.triggers, long_away_split_seconds=0, max_away_recall_seconds=600)
+        self.app.settings = replace(self.app.settings, triggers=triggers)
+        quiz, snapshot = self.distraction_case()
+        self.app._start_distraction_followup(quiz, "核对日志", is_user_step=True)
+        fu = self.app.followup
+        working = replace(snapshot, current=snapshot.work[0].context)
+        self.app._observe(replace(working, now=self.start + 10, afk_gaps=[(self.start - 700, self.start - 100)]))
+        self.assertIs(self.app.followup, fu)
+        self.assertEqual(fu.work_accum, 10)
+
+        short_gap = (self.start + 10, self.start + 10 + triggers.away_seconds)
+        self.app._observe(replace(working, now=short_gap[1], afk_gaps=[short_gap]))
+        self.assertEqual(fu.work_accum, 0)
+        self.app._observe(replace(working, now=short_gap[1] + 10, afk_gaps=[short_gap]))
+        self.assertEqual(fu.work_accum, 10)
+
+        long_gap = (short_gap[1] + 10, short_gap[1] + 610)
+        self.app._observe(replace(working, now=long_gap[1], afk_gaps=[short_gap, long_gap]))
+        self.assertIsNone(self.app.followup)
+
     def test_distraction_followup_reminds_and_ends_after_cumulative_work(self):
         triggers = replace(self.app.settings.triggers, warmup_seconds=45, followup_seconds=15)
         self.app.settings = replace(self.app.settings, triggers=triggers)
@@ -603,6 +775,59 @@ class PanelTests(_AppTestCase):
         self.assertIsNone(self.ui._panel_window)
         self.run_action()
         self.assertEqual(self.ui._browse_manager_window.title(), "刷网页提醒")
+
+    def test_panel_start_log_uses_secondary_row_and_keeps_primary_shortcuts(self):
+        window = self.open_panel()
+        expected = ("立即结算", "刷网页提醒", "打开今日日记", "兑换奖励", "日常奖励加分", "PC 外超刷补扣")
+        primary = self.widget(tk.Button, "1  立即结算", window=window).master
+        self.assertEqual([widget.cget("text") for widget in primary.winfo_children()],
+                         [f"{index}  {label}" for index, label in enumerate(expected, 1)])
+        for index in range(1, 7):
+            self.assertTrue(window.bind(f"<Alt-KeyPress-{index}>"))
+        self.assertFalse(window.bind("<Alt-KeyPress-7>"))
+
+        start_log = self.widget(tk.Button, "启动记录", window=window)
+        self.assertIs(start_log.master, self.widget(tk.Button, "查看统计", window=window).master)
+        start_log.invoke()
+        self.assertFalse(window.winfo_exists())
+        self.run_action()
+        self.ui.root.update()
+        moment = self.ui._motivation_window
+        self.assertEqual(moment.title(), "启动记录")
+        labels = self.visible_text(moment)
+        self.assertIn(f"{datetime.fromtimestamp(self.now):%H:%M} · 手动记录", labels)
+        self.assertFalse(any("分钟" in label for label in labels))
+
+    def test_tray_start_log_opens_manual_prompt(self):
+        self.app.settings = replace(self.app.settings, panel=PanelSettings(""))
+
+        def use_tray():
+            self.run_action()
+            items = list(self.ui.icon.menu)
+            labels = [item.text for item in items]
+            item = items[labels.index("打开今日日记") + 1]
+            self.assertEqual(item.text, "启动记录...")
+            item(self.ui.icon)
+            self.run_action()
+            self.assertEqual(self.ui._motivation_window.title(), "启动记录")
+
+        with patch.object(self.ui.root, "mainloop", side_effect=use_tray), patch.object(self.ui, "stop"):
+            self.app.run()
+
+    def test_distraction_timeout_destroys_the_quiz_window(self):
+        triggers = replace(self.app.settings.triggers, distraction_ignore_seconds=10)
+        self.app.settings = replace(self.app.settings, triggers=triggers)
+        spans = [Span(self.now - 600, self.now, Context("Code.exe", "工作文件", "work"))]
+        block = build_block(spans)
+        self.app._start_quiz(Quiz("分心拉回", block.trace, recall=Recall("distraction", block),
+                                  questions=[dict(question="下一步做什么？", focus="工作文件", answer_criteria="具体行动")]))
+        window = self.ui._quiz_window
+        self.assertTrue(self.ui.quiz_window_visible())
+        self.clock.return_value = self.now + 10
+        self.app._observe(Snapshot(self.now + 10, spans, Context("chrome.exe", "测试视频", "distraction"),
+                                   True, False, True, None))
+        self.assertFalse(window.winfo_exists())
+        self.assertIsNotNone(self.app.followup)
 
     def test_todo_categories_and_budgets_are_saved(self):
         window = self.open_panel()
@@ -1069,7 +1294,10 @@ class PanelTests(_AppTestCase):
         self.ledger.add_bonus("3", "准备余额")
 
         def redeem(window):
-            amount = self.widget(ttk.Entry, window=window)
+            amount, _note = [widget for widget in self.widgets(window) if isinstance(widget, ttk.Entry)]
+            self.assertIs(window.focus_get(), amount)
+            self.assertNotIn("实付金额（¥）：", self.visible_text(window))
+            self.assertNotIn("品类倍率：", self.visible_text(window))
             confirm = self.widget(tk.Button, "确认兑换", window=window)
             self.assertEqual(self.widget(tk.Button, "买一份小零食", window=window).cget("state"), "disabled")
             for value, message in (("NaN", "请输入正数"), ("1.001", "最多两位小数"), ("3.01", "余额不足")):
@@ -1099,6 +1327,75 @@ class PanelTests(_AppTestCase):
 
         self.run_dialog(self.app._deduct, overdraft)
         self.assertEqual(self.ledger.balance(), -258)
+
+    def test_reward_currency_conversion_respects_manual_edits_and_balance(self):
+        self.app.settings = replace(
+            self.app.settings, reward_points_per_yuan=Decimal(5), reward_rate_multipliers=(
+                RateMultiplier("吃喝 / 默认", Decimal("1.0")),
+                RateMultiplier("非饮食 / 体验", Decimal("0.8")),
+            ),
+        )
+        self.ledger.add_bonus("35", "准备余额")
+
+        def redeem(window):
+            yuan, amount, note = [widget for widget in self.widgets(window) if isinstance(widget, ttk.Entry)]
+            self.assertIs(window.focus_get(), yuan)
+            default = self.widget(tk.Button, "吃喝 / 默认 1.0x", window=window)
+            experience = self.widget(tk.Button, "非饮食 / 体验 0.8x", window=window)
+            self.assertEqual((default.cget("bg"), experience.cget("bg")), (PANEL_GREEN, PANEL_CARD))
+            self.widget(tk.Label, "（5 积分/元）", window=window)
+            experience.invoke()
+            self.widget(tk.Label, "（4 积分/元）", window=window)
+            self.assertEqual((amount.get(), note.get()), ("", ""))
+            default.invoke()
+
+            yuan.insert(0, "7.9")
+            self.assertEqual((amount.get(), note.get()), ("39.5", "消费 ¥7.9（吃喝 / 默认 1.0x）"))
+            yuan.event_generate("<Return>")
+            self.widget(tk.Label, "余额不足", window=window)
+            self.assertEqual(self.ledger.balance(), 3500)
+
+            experience.event_generate("<Enter>")
+            self.assertEqual(experience.cget("bg"), PANEL_TINT)
+            experience.invoke()
+            experience.event_generate("<Leave>")
+            self.assertEqual((default.cget("bg"), experience.cget("bg")), (PANEL_CARD, PANEL_GREEN))
+            self.widget(tk.Label, "（4 积分/元）", window=window)
+            self.assertEqual((amount.get(), note.get()), ("31.6", "消费 ¥7.9（非饮食 / 体验 0.8x）"))
+
+            note.delete(0, "end")
+            note.insert(0, "书亦烧仙草")
+            default.invoke()
+            self.assertEqual((amount.get(), note.get()), ("39.5", "书亦烧仙草"))
+            yuan.delete(0, "end")
+            yuan.insert(0, "8")
+            self.assertEqual((amount.get(), note.get()), ("40", "书亦烧仙草"))
+            amount.delete(0, "end")
+            amount.insert(0, "29.90")
+            yuan.event_generate("<Return>")
+
+        self.run_dialog(self.app._redeem, redeem)
+        self.assertEqual(self.ledger.balance(), 510)
+        rows = self.ledger.db.execute("SELECT amount_cents, note FROM redemptions")
+        self.assertEqual([tuple(row) for row in rows], [(2990, "书亦烧仙草")])
+
+    def test_reward_currency_conversion_without_multipliers(self):
+        self.app.settings = replace(self.app.settings, reward_points_per_yuan=Decimal("4.5"))
+        self.ledger.add_bonus("10", "准备余额")
+
+        def redeem(window):
+            yuan, amount, note = [widget for widget in self.widgets(window) if isinstance(widget, ttk.Entry)]
+            self.assertNotIn("品类倍率：", self.visible_text(window))
+            self.widget(tk.Label, "（4.5 积分/元）", window=window)
+            yuan.insert(0, "0.01")
+            self.assertEqual((amount.get(), note.get()), ("0.05", "消费 ¥0.01"))
+            yuan.event_generate("<Return>")
+
+        self.run_dialog(self.app._redeem, redeem)
+        self.assertEqual(self.ledger.balance(), 995)
+
+        self.run_dialog(self.app._redeem, lambda window: self.widget(tk.Button, "买一份小零食", window=window).invoke())
+        self.assertEqual(self.ledger.balance(), 495)
 
     def test_win32_hotkey_and_tray_toggle_and_conflict_fallback(self):
         self.app.settings = replace(self.app.settings, panel=PanelSettings(TEST_HOTKEY))

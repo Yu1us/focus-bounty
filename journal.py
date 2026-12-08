@@ -764,8 +764,8 @@ def append_browse_note(settings: JournalSettings, *, action: str, trace: list[di
     return _append(path, settings, now, "\n".join(lines))
 
 
-def append_motivation_moment(settings: JournalSettings, *, when: datetime, day_start_hour: int,
-                             away_range: str, away_minutes: float, moment: str,
+def append_motivation_moment(settings: JournalSettings, *, when: datetime, day_start_hour: int, moment: str,
+                             away_range: str = "", away_minutes: float | None = None,
                              followup: MotivationFollowup | None = None,
                              options_chosen: tuple[str, ...] = (), extra: str = "") -> Path | None:
     day = logical_day(when.timestamp(), day_start_hour)
@@ -773,8 +773,9 @@ def append_motivation_moment(settings: JournalSettings, *, when: datetime, day_s
     if path is None:
         return None
     label = followup.label if followup is not None else "?"
-    lines = [f"- {when:%H:%M} `[{label}]` {' '.join(moment.split())}",
-             f"  - 离开：{away_range}（约 {away_minutes:.0f} 分钟）"]
+    lines = [f"- {when:%H:%M} `[{label}]` {' '.join(moment.split())}"]
+    if away_range and away_minutes is not None:
+        lines.append(f"  - 离开：{away_range}（约 {away_minutes:.0f} 分钟）")
     if followup is not None:
         options = " / ".join(followup.options)
         lines.append(f"  - 追问：{followup.question}（选项：{options}）")

@@ -129,7 +129,7 @@ class MotivationTrackerTests(unittest.TestCase):
         snapshot = self.poll(tracker)
         self.assertEqual(snapshot.work, [])
         self.assertEqual(snapshot.current, NEUTRAL)
-        self.assertEqual(snapshot.afk_gaps, [])
+        self.assertEqual(snapshot.afk_gaps, [(snapshot.now - 300, RETURNED)])
         self.assertEqual(snapshot.motivation_gap, (RETURNED - away_seconds, RETURNED))
         self.assertEqual(self.poll(tracker, RETURNED + 13).motivation_gap, snapshot.motivation_gap)
         self.assertEqual(len(tracker.backfills), 1)
@@ -152,6 +152,50 @@ class MotivationTrackerTests(unittest.TestCase):
         snapshot = self.poll(tracker)
         self.assertIsNone(snapshot.current)
         self.assertEqual(snapshot.motivation_gap, (RETURNED - 3600, RETURNED))
+
+    def test_fragmented_61_minute_break_merges_for_split_and_motivation(self):
+        start = datetime(2026, 12, 8, 16, 17, 30).timestamp()
+        returned = datetime(2026, 12, 8, 17, 19).timestamp()
+        anchor = start - 600
+        touch = datetime(2026, 12, 8, 16, 37).timestamp()
+        afk = [Event(anchor, start, {"status": "not-afk"})]
+        left = start
+        for hour, minute, seconds in ((16, 37, 44), (16, 50, 8), (16, 57, 0),
+                                      (17, 2, 0), (17, 10, 0), (17, 15, 0)):
+            right = datetime(2026, 12, 8, hour, minute).timestamp()
+            afk.append(Event(left, right, {"status": "afk"}))
+            left = right + seconds
+            afk.append(Event(right, left, {"status": "not-afk"}))
+        afk.extend((Event(left, returned, {"status": "afk"}),
+                    Event(returned, returned + 60, {"status": "not-afk"})))
+        work = {"app": WORK.app, "title": WORK.title}
+        windows = [Event(anchor, start, work), Event(touch, touch + 44, {"app": "WeChat.exe", "title": "微信"}),
+                   Event(returned, returned + 60, work)]
+
+        with patch("aw_tracker.time", return_value=returned + 1):
+            snapshot = ReplayTracker(self.settings, afk, windows).poll(anchor)
+            real_work = [windows[0], Event(touch, touch + 44, work), windows[-1]]
+            split = ReplayTracker(self.settings, afk, real_work).poll(anchor)
+
+        self.assertEqual(snapshot.afk_gaps, [(start, returned)])
+        self.assertEqual(snapshot.motivation_gap, (start, returned))
+        self.assertEqual((returned - start) / 60, 61.5)
+        self.assertEqual(snapshot.work, [Span(anchor, start, WORK), Span(returned, returned + 1, WORK)])
+        self.assertEqual(split.afk_gaps, [(start, touch), (touch + 44, returned)])
+        self.assertEqual(split.motivation_gap, (touch + 44, returned))
+        self.assertIn(Span(touch, touch + 44, WORK), split.work)
+
+    def test_backfill_crosses_heartbeats_beyond_the_window_lookback(self):
+        start = RETURNED - 3600
+        zero = RETURNED - 650
+        short = RETURNED - 303  # The lookback boundary falls inside this eight-second event.
+        tracker = ReplayTracker(self.settings, [
+            Event(start, zero, {"status": "afk"}), Event(zero, zero, {"status": "not-afk"}),
+            Event(zero, short, {"status": "afk"}), Event(short, short + 8, {"status": "not-afk"}),
+            Event(short + 8, RETURNED, {"status": "afk"}), Event(RETURNED, RETURNED + 60, {"status": "not-afk"}),
+        ], [])
+        self.assertEqual(self.poll(tracker).motivation_gap, (start, RETURNED))
+        self.assertEqual([bucket for bucket, _, _ in tracker.backfills], ["aw-watcher-afk_test"])
 
 
 class MotivationLLMTests(unittest.TestCase):
@@ -410,6 +454,58 @@ class MotivationAppTests(unittest.TestCase):
         note = (self.folder / "2026-12-07.md").read_text(encoding="utf-8")
         self.assertEqual(note.count("  - 追问："), 1)
         self.assertIn("  - 回答：身体没那么沉了；知道先去洗脸了；补充：补记", note)
+
+    def test_manual_prompt_uses_same_followup_with_automatic_disabled(self):
+        self.app.settings = replace(self.settings, motivation=MotivationSettings(enabled=False))
+        self.app._open_motivation_moment()
+        self.app._open_motivation_moment()
+        prompt, = self.ui.prompts
+        self.assertEqual((prompt["away_range"], prompt["away_minutes"]), ("", None))
+        self.assertEqual(prompt["when"], datetime.fromtimestamp(self.now))
+
+        response = {"label": FOLLOWUP.label, "question": FOLLOWUP.question, "options": list(CHOICES)}
+        with patch.object(self.app.llm, "_request", return_value=response) as request:
+            prompt["submit"](MOMENT)
+            self.app.actions.get(timeout=3)()
+        self.assertEqual(json.loads(request.call_args.args[0]), {"用户原话": MOMENT, "本地时间": "2026-12-07 13:40"})
+        followup, save = self.ui.followups[0]
+        self.assertEqual(followup, FOLLOWUP)
+        save(CHOICES[:2], "补记")
+        note = (self.folder / "2026-12-07.md").read_text(encoding="utf-8")
+        self.assertIn("## 启动记录\n\n- 13:40 `[- 卡死→翻转]` 第一次闹钟响了起不来。 第二次响时站起来了。", note)
+        self.assertIn("  - 回答：身体没那么沉了；知道先去洗脸了；补充：补记", note)
+        self.assertNotIn("  - 离开：", note)
+        self.assertEqual(list(self.folder.glob("*.motivation-count")), [])
+
+    def test_manual_prompt_ignores_existing_quota_and_keeps_offline_draft(self):
+        self.app._observe(self.returned())
+        self.ui.prompts[0]["dismiss"]()
+        quota, = self.folder.glob("*.motivation-count")
+        saved = quota.read_bytes()
+        self.assertEqual(int(saved.split()[1]), self.settings.motivation.max_prompts_per_day)
+
+        self.app._open_motivation_moment()
+        self.assertEqual(len(self.ui.prompts), 2)
+        self.app.llm.offline = True
+        self.ui.prompts[-1]["submit"](MOMENT)
+        self.app.actions.get(timeout=3)()
+
+        self.assertEqual(quota.read_bytes(), saved)
+        self.assertEqual(self.ui.followups, [])
+        self.assertIn(("启动记录", "已记下（追问生成失败）"), self.ui.notices)
+        self.assertEqual((self.folder / "2026-12-07.md").read_text(encoding="utf-8"),
+                         "## 启动记录\n\n- 13:40 `[?]` 第一次闹钟响了起不来。 第二次响时站起来了。\n")
+
+    def test_manual_prompt_checks_journal_and_blocking_popup(self):
+        for journal in (JournalSettings(False, self.folder), JournalSettings(True, None)):
+            self.app.settings = replace(self.settings, journal=journal)
+            self.app._open_motivation_moment()
+            self.assertEqual(self.ui.notices[-1], ("启动记录", "启用 Obsidian 日记后即可使用启动记录。"))
+        self.app.settings = self.settings
+        self.ui.modal = True
+        self.app._open_motivation_moment()
+        self.assertEqual(self.ui.notices[-1], ("启动记录", "请先处理当前弹窗，再打开启动记录。"))
+        self.assertEqual(self.ui.prompts, [])
 
     def test_close_during_loading_keeps_draft_and_ignores_result(self):
         response = {"label": FOLLOWUP.label, "question": FOLLOWUP.question, "options": list(CHOICES)}

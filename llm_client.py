@@ -507,12 +507,14 @@ class LLMClient:
             raise LLMError("模型返回的子步格式错误，或重复了已有或弃选的子步")
         return suggestions
 
-    def generate_motivation_followup(self, moment: str, *, local_time: str, away_range: str,
-                                     away_minutes: float) -> MotivationFollowup:
+    def generate_motivation_followup(self, moment: str, *, local_time: str, away_range: str = "",
+                                     away_minutes: float | None = None) -> MotivationFollowup:
         if self.offline:
             raise LLMError("离线模式")
-        prompt = json.dumps({"用户原话": moment, "本地时间": local_time,
-                             "离开时段": f"{away_range}（约 {away_minutes:.0f} 分钟）"}, ensure_ascii=False)
+        data = {"用户原话": moment, "本地时间": local_time}
+        if away_range and away_minutes is not None:
+            data["离开时段"] = f"{away_range}（约 {away_minutes:.0f} 分钟）"
+        prompt = json.dumps(data, ensure_ascii=False)
         response = self._request(prompt, (), model_override=self.settings.fast_model or self.settings.model,
                                  system=MOTIVATION_SYSTEM, timeout=min(25, self.settings.timeout))
         label = field(response, "label", 12)

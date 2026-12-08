@@ -83,9 +83,11 @@ class DistractionFollowup:
     work_browser: str
     work_window: WindowRef | None
     distraction_window: WindowRef | None
+    started_at: float
     last_observed_at: float
     distraction_accum: float = 0.0
     work_accum: float = 0.0
+    afk_accum: float = 0.0
     attempts: int = 0
 
 
@@ -171,6 +173,8 @@ class Quiz:
     questions: list[Question] = field(default_factory=list)
     answers: list[str] = field(default_factory=list)
     show_loading: bool = False
+    ignore_observed_at: float | None = None
+    ignored_seconds: float = 0.0
     started_at: float | None = None
     ended_at: float | None = None
     raw_seconds: float | None = None
@@ -282,6 +286,7 @@ class App:
                 ("记一条待办...", self._add_todo),
                 (self._browse_menu_text, self._show_browse_manager),
                 ("打开今日日记", self._open_today_journal),
+                ("启动记录...", self._open_motivation_moment),
                 None,
                 ("积分账本", ledger_submenu),
                 ("查看统计", self._show_stats),
@@ -734,15 +739,40 @@ class App:
             self.followup_open = False
             self.ui.close_quiz_window()
 
-    def _observe_followup(self, snapshot: Snapshot, block: Block | None, progress: float) -> bool:
+    def _observe_followup_away(self, snapshot: Snapshot) -> float:
+        fu = self.followup
+        if fu is None or snapshot.now <= fu.last_observed_at:
+            return 0.0
+        elapsed = snapshot.now - fu.last_observed_at
+        if not snapshot.active:
+            fu.afk_accum += elapsed
+        away_seconds = fu.afk_accum
+        dt = elapsed if not fu.afk_accum else 0.0
+        for start, end in snapshot.afk_gaps:
+            if start >= fu.started_at and end > fu.last_observed_at:
+                away_seconds = max(away_seconds, end - start)
+                dt = min(dt, snapshot.now - end)
+        fu.last_observed_at = snapshot.now
+        if snapshot.active:
+            fu.afk_accum = 0.0
+        triggers = self.settings.triggers
+        if any(0 < limit <= away_seconds for limit in (triggers.long_away_split_seconds,
+                                                       triggers.max_away_recall_seconds)):
+            log.info("离开 %.1f 分钟，结束旧的娱乐停留跟进", away_seconds / 60)
+            self._clear_followup()
+            return 0.0
+        if away_seconds >= triggers.away_seconds and 0 < fu.work_accum < triggers.warmup_seconds:
+            log.info("离开 %.1f 分钟，重置娱乐停留跟进的工作累计", away_seconds / 60)
+            fu.work_accum = 0.0
+        return min(dt, self.settings.poll_seconds * 3)
+
+    def _observe_followup(self, snapshot: Snapshot, block: Block | None, progress: float, dt: float) -> bool:
         fu = self.followup
         if fu is None:
             return False
         if not block or progress <= 0:
             self._clear_followup()
             return False
-        dt = max(0.0, min(snapshot.now - fu.last_observed_at, self.settings.poll_seconds * 3))
-        fu.last_observed_at = snapshot.now
         triggers = self.settings.triggers
         if snapshot.active and snapshot.current and snapshot.current.kind == "work":
             fu.work_accum += dt
@@ -805,7 +835,6 @@ class App:
                     self.followup = None
                 else:
                     fu.distraction_accum = 0.0
-                    fu.last_observed_at = time()
 
         def handle_dismiss():
             self.followup_open = False
@@ -815,7 +844,6 @@ class App:
                     self.followup = None
                 else:
                     fu.distraction_accum = 0.0
-                    fu.last_observed_at = time()
 
         self.ui.show_followup(
             attempt=fu.attempts,
@@ -1073,7 +1101,8 @@ class App:
         triggers = self.settings.triggers
         if not snapshot.active or triggers.long_away_split_seconds <= 0 or not snapshot.afk_gaps:
             return False
-        split = find_long_away_split(snapshot.work, snapshot.afk_gaps, self.checkpoint.deduction,
+        gaps = [(start, end) for start, end in snapshot.afk_gaps if end - start >= triggers.long_away_split_seconds]
+        split = find_long_away_split(snapshot.work, gaps, self.checkpoint.deduction,
                                      triggers.long_away_min_seconds)
         if split is None or split.key == self.dismissed_long_away_key:
             return False
@@ -1198,11 +1227,26 @@ class App:
         if self._reserve_motivation_prompt(now, pending.started_at):
             self._show_motivation(pending)
 
-    def _show_motivation(self, pending: MotivationReturn) -> None:
+    def _open_motivation_moment(self) -> None:
+        journal = self.settings.journal
+        if not journal.enabled or journal.directory is None:
+            self.ui.notify("启动记录", "启用 Obsidian 日记后即可使用启动记录。")
+            return
+        if self.motivation_open:
+            return
+        if self.quiz or self.manual or self.ui.modal or self.ui.has_popup():
+            self.ui.notify("启动记录", "请先处理当前弹窗，再打开启动记录。")
+            return
+        self._show_motivation()
+
+    def _show_motivation(self, pending: MotivationReturn | None = None) -> None:
         self.motivation_open = True
-        when = datetime.fromtimestamp(pending.returned_at)
-        away_range = f"{datetime.fromtimestamp(pending.started_at):%H:%M} – {when:%H:%M}"
-        away_minutes = (pending.returned_at - pending.started_at) / 60
+        when = datetime.fromtimestamp(pending.returned_at if pending is not None else time())
+        away_range = ""
+        away_minutes = None
+        if pending is not None:
+            away_range = f"{datetime.fromtimestamp(pending.started_at):%H:%M} – {when:%H:%M}"
+            away_minutes = (pending.returned_at - pending.started_at) / 60
         moment = ""
         finished = False
 
@@ -1247,9 +1291,9 @@ class App:
             ), generated, failed)
 
         show_followup = self.ui.show_motivation_moment(
-            away_range=away_range, away_minutes=away_minutes, submit=submit, dismiss=finish,
+            away_range=away_range, away_minutes=away_minutes, when=when, submit=submit, dismiss=finish,
         )
-        log.info("已显示启动记录弹窗 | 离开 %.1f 分钟", away_minutes)
+        log.info("已显示启动记录弹窗 | %s", f"离开 {away_minutes:.1f} 分钟" if away_minutes is not None else "手动")
 
     def _observe(self, snapshot: Snapshot) -> None:
         self._queue_motivation(snapshot)
@@ -1290,6 +1334,7 @@ class App:
             if not self.ui.modal and not exploring:
                 self._observe_browse(snapshot, 0.0)
             return
+        followup_dt = self._observe_followup_away(snapshot)
         if not self.quiz and not self.ui.modal and not self.followup_open and not self.long_away_open and (not leisure or self.manual):
             snapshot = self._rollover_if_needed(snapshot)
             if snapshot.active and self.deferred_notices:
@@ -1302,7 +1347,10 @@ class App:
         suffix = " · 等待浏览器扩展" if not snapshot.has_web else ""
         if not self.quiz:
             self._tracking_status(f"区块 {progress / 60:.1f} 分钟{suffix}", snapshot.now)
-        if self.quiz or self.ui.modal or self.followup_open or self.long_away_open or self.chore_prompt is not None:
+        if self.quiz is not None:
+            self._observe_distraction_quiz(self.quiz, snapshot)
+            return
+        if self.ui.modal or self.followup_open or self.long_away_open or self.chore_prompt is not None:
             return
         if self.manual:
             self.manual = False
@@ -1328,7 +1376,7 @@ class App:
         if snapshot.active and progress >= triggers.focus_seconds:
             self._start_block(build_block(snapshot.work, triggers.focus_seconds + self.checkpoint.deduction), "focus")
             return
-        if self.followup is not None and self._observe_followup(snapshot, block, progress):
+        if self._observe_followup(snapshot, block, progress, followup_dt):
             return
         if not snapshot.recall or not block or progress <= 0:
             return
@@ -1483,7 +1531,8 @@ class App:
              ("打开今日日记", self._open_today_journal),
              ("兑换奖励", self._redeem), ("日常奖励加分", self._bonus), ("PC 外超刷补扣", self._deduct)),
             ((self._wrap_up_menu_text, self._toggle_wrap_up),
-             ("查看统计", self._show_stats), ("账本变动记录", self._show_redemptions), ("退出", self.stop)),
+             ("查看统计", self._show_stats), ("账本变动记录", self._show_redemptions),
+             ("启动记录...", self._open_motivation_moment), ("退出", self.stop)),
             summary=self._panel_summary, unit=self.settings.reward_unit, enqueue=self.actions.put,
             browse_status=self._browse_status, manage_browse=self._show_browse_manager,
             end_browse_plan=self._end_browse_plan, restore_browse=lambda: self._set_browse_muted(time(), False),
@@ -1959,8 +2008,22 @@ class App:
         if quiz and quiz.recall and quiz.recall.trigger == "distraction" and not quiz.answers:
             self._finish_quiz()
 
+    def _observe_distraction_quiz(self, quiz: Quiz, snapshot: Snapshot) -> None:
+        limit = self.settings.triggers.distraction_ignore_seconds
+        observed_at = quiz.ignore_observed_at
+        if (limit <= 0 or quiz.recall is None or quiz.recall.trigger != "distraction" or quiz.answers
+                or observed_at is None or snapshot.now <= observed_at or not self.ui.quiz_window_visible()):
+            return
+        quiz.ignore_observed_at = snapshot.now
+        if snapshot.active and snapshot.current is not None and snapshot.current.kind == "distraction":
+            quiz.ignored_seconds += min(snapshot.now - observed_at, self.settings.poll_seconds * 3)
+            if quiz.ignored_seconds >= limit:
+                log.info("娱乐停留弹窗长时间未处理，视同跳过并转入轻量二次拉回")
+                self._answered(quiz, None)
+
     def _show_quiz(self, quiz: Quiz, hint: str) -> None:
         def answered(answers):
+            quiz.ignore_observed_at = None
             self.actions.put(lambda: self._answered(quiz, answers))
 
         is_distraction = bool(quiz.recall and quiz.recall.trigger == "distraction")
@@ -1973,6 +2036,8 @@ class App:
             summary = " · ".join(part for part in (summary, quiz.goal.description(quiz.spent_minutes)) if part)
         self.ui.quiz(quiz.title, quiz.questions, answered, hint, submit_label=submit_label,
                      focus_summary=summary)
+        if is_distraction:
+            quiz.ignore_observed_at = time()
 
     def _recall_anchor(self, step_text: str, *, is_user_step: bool) -> str:
         state = read_focus_state(self.settings.journal, datetime.fromtimestamp(time()))
@@ -1997,6 +2062,7 @@ class App:
     def _start_distraction_followup(self, quiz: Quiz, step_text: str, *, is_user_step: bool) -> None:
         if not self.monitoring or not quiz.recall:
             return
+        now = time()
         self.followup = DistractionFollowup(
             next_step=step_text,
             is_user_step=is_user_step,
@@ -2005,7 +2071,8 @@ class App:
             work_browser=quiz.recall.work_browser,
             work_window=quiz.recall.work_window,
             distraction_window=quiz.recall.distraction_window or self.last_distraction_window,
-            last_observed_at=time(),
+            started_at=now,
+            last_observed_at=now,
         )
 
     def _answered(self, quiz: Quiz, answers: list[str] | None) -> None:
@@ -2251,7 +2318,11 @@ class App:
     def _redeem(self) -> None:
         unit = self.settings.reward_unit
         presets = [(preset.name, preset.cost) for preset in self.settings.reward_presets]
-        chosen = self.ui.redeem_dialog("兑换奖励", self.ledger.balance(), unit, presets)
+        chosen = self.ui.redeem_dialog(
+            "兑换奖励", self.ledger.balance(), unit, presets,
+            currency_rate=self.settings.reward_points_per_yuan,
+            rate_multipliers=[(m.name, m.multiplier) for m in self.settings.reward_rate_multipliers],
+        )
         if chosen is not None:
             amount, note = chosen
             balance = self.ledger.redeem(amount, note or "手动兑换")

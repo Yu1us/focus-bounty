@@ -35,6 +35,7 @@ Most productivity timers fail ADHD brains and chronic procrastinators in two pre
 - **AI Proof-of-Focus Quizzes**: Every 45 minutes of verified active work (or on manual settle), an LLM inspects your ActivityWatch timeline and up to 3 in-memory snapshots to ask **1 concise, substantive question** about what you were *actually* working on (e.g., a bug's root cause, a paper's method, or the next step in your code)—never trivial meta-questions like *"Which app was open?"*.
 - **Graded Bounty Settlement**: Pass (≥80) earns **100%** credit; partial (≥50) earns **60%**; fail earns **25%**; skipping earns **10%**. Verified focus converts directly into reward points in your local SQLite ledger.
 - **Distraction & AFK Recall Pull-Back**: Go AFK for 4+ minutes or drift into a distraction app/site for 90+ seconds, and Focus Bounty triggers a quick recall check-in (*"Where did you leave off, or what is your first step back?"*). Passing keeps your progress; failing or skipping deducts 5 minutes from the unsettled block.
+  Continued distraction after the quiz appears counts toward `triggers.distraction_ignore_seconds` (90 seconds by default). At that threshold, the app treats the quiz as skipped and starts a lighter follow-up. Set it to `0` to disable automatic skipping.
 - **Full Dopamine Economy**: Redeem earned points guilt-free for breaks, coffee, snacks, or games (`--redeem`), award yourself manual habit bonuses for workouts or offline discipline (`--bonus`), and even log off-PC doomscrolling as overdraft debt (`--deduct`) to earn back through real focus.
 - **Automatic Daily Review Notes**: Optionally append every verified focus Q&A straight into your **Obsidian** or plain **Markdown** daily notes under a custom heading (e.g., `## 工作复盘`).
 
@@ -201,6 +202,7 @@ Enable automatic review logging in `config.json`:
 Whenever you submit a non-empty answer in a settlement or recall quiz, Focus Bounty appends a structured Markdown summary (time span, duration, apps, topics, Q&A, score, and bounty earned) right under `section_heading`.
 
 When the journal is enabled and its directory is configured, Start Log (启动记录) prompts you after an AFK return, asks one optional follow-up, and saves the entry under `journal.motivation_heading` (`## 启动记录`). Set `motivation.enabled`, `min_away_minutes`, `max_prompts_per_day`, and `queue_timeout_minutes` in the `motivation` section (defaults `true`, `30`, `1`, and `30`).
+Open Start Log from the tray or Quick Panel to record a moment at any time. The daily limit applies to automatic prompts.
 
 ---
 
