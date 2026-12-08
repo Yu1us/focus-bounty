@@ -267,6 +267,7 @@ class DesktopStub:
         self.root = self
         self.cards = []
         self.gap = None
+        self.gap_detail = ""
         self.status_text = ""
         self.notices = []
 
@@ -285,11 +286,14 @@ class DesktopStub:
     def close_browse_guard(self):
         pass
 
-    def update_gap_anchor(self, title, waiting, cue, actions, *, wake=False):
+    def update_gap_anchor(self, title, waiting, cue, actions, *, wake=False, detail="", exploration=False,
+                          compact=False, on_click=None):
         self.gap = (title, waiting, cue)
+        self.gap_detail = detail
 
     def close_gap_anchor(self):
         self.gap = None
+        self.gap_detail = ""
 
     def quiz_window_visible(self):
         return False
@@ -401,6 +405,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.ledger.checkpoint().intentional_until, first_until)
         self.assertIn("计划内刷网页至 22:15 · 区块", self.app.ui.status_text)
         self.assertEqual(self.app._browse_menu_text(), "计划内刷网页（至 22:15）")
+        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 15:00")
         note = daily_note_path(self.app.settings.journal, datetime.fromtimestamp(self.now))
         self.assertIn("22:00 · 计划内刷网页 15 分钟", note.read_text(encoding="utf-8"))
         work = [Span(self.now - 600, self.now - 240, WORK)]
@@ -410,12 +415,14 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(self.app.quiz)
         self.now = first_until
         self.app._observe(web_snapshot(self.now, work=work))
+        self.assertIsNone(self.app.ui.gap)
         self.assertIn("上一轮计划内刷网页已到时间，此前写下：看完这期测评", self.app.browse_prompt.context)
         self.assertTrue(self.app.ui.cards[-1][1].startswith("上一轮计划内刷网页已到时间"))
         self.assertEqual(self.app.browse_renewals, 1)
         self.app._observe(web_snapshot(self.now + 1, work=work))
         self.assertEqual(len(self.app.ui.cards), 2)
         self.choose("continue", "只看完对比片段")
+        self.assertEqual(self.app.ui.gap, ("计划内刷网页", (), "目标：只看完对比片段"))
         self.now += 15 * 60
         self.app._observe(Snapshot(self.now, [], WORK, True, True, True, None))
         self.assertEqual(len(self.app.ui.cards), 2)
@@ -452,6 +459,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.distraction_resume_at, self.now)
         self.assertEqual(self.app.ui.notices, [("刷网页提醒", "检测到已连续回到工作，已自动结束计划内刷网页。")])
         self.assertNotIn("计划内刷网页", self.app.ui.status_text)
+        self.assertIsNone(self.app.ui.gap)
         self.assertEqual(tuple(self.ledger.db.execute("SELECT trigger_type, status FROM work").fetchone()),
                          ("focus", "pending"))
         self.assertEqual(self.app.quiz.raw_seconds, 300)
@@ -487,6 +495,7 @@ class AppTests(unittest.TestCase):
         self.app._tick()
         self.app._save_manual_browse_plan(500, "读一篇文章", False)
         self.assertEqual(self.ledger.checkpoint().intentional_until, datetime(2026, 12, 7, 4).timestamp())
+        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 300:00")
         note = daily_note_path(self.app.settings.journal, datetime.fromtimestamp(self.now))
         self.assertIn("23:00 · 计划内刷网页至 04:00", note.read_text(encoding="utf-8"))
         self.now = datetime(2026, 12, 7, 4).timestamp()
@@ -495,6 +504,7 @@ class AppTests(unittest.TestCase):
         state = self.ledger.checkpoint()
         self.assertEqual((state.paused_until, state.browse_muted_until, state.intentional_until, state.intentional_note),
                          (0, 0, 0, ""))
+        self.assertIsNone(self.app.ui.gap)
         self.assert_uncharged()
 
     def test_legacy_recall_keeps_priority_with_work_progress(self):
@@ -603,6 +613,56 @@ class AppTests(unittest.TestCase):
         self.app._tick()
         self.assertIsNone(self.app.ui.gap)
         self.assertIsNone(self.app.active_filler)
+
+    def test_anchor_priority_restores_waiting_and_filler_at_browse_expiry(self):
+        settings = self.app.settings.journal
+        when = datetime.fromtimestamp(self.now)
+        daily_note_path(settings, when).write_text(
+            "## 今日待办\n- [ ] 🎯 主线任务\n  - [ ] 等构建 #等待\n- [ ] 发回执 #轻\n", encoding="utf-8"
+        )
+        state = read_focus_state(settings, when)
+        self.app._sync_gap_anchor(state, state.lightweight_todos[0])
+        work_anchor = ("主线任务", ("等构建",), "填缝中：发回执")
+        self.assertEqual(self.app.ui.gap, work_anchor)
+
+        self.app._save_manual_browse_plan(15, "看完测评", False)
+        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 15:00")
+        self.assertTrue(self.app._start_exploration("查一个问题"))
+        self.app._save_manual_browse_plan(15, "只看完对比片段", False)
+        self.assertEqual(self.app.ui.gap[0], "查一个问题")
+        self.app.polling = True
+        self.now += 60
+        self.app._tick()
+        self.assertIn("限时探索：查一个问题（剩 09:00）", self.app.ui.gap_detail)
+
+        self.app._finish_exploration(self.app.checkpoint.explore_started_at, return_window=False)
+        self.assertEqual(self.app.ui.gap, ("计划内刷网页", (), "目标：只看完对比片段"))
+        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 14:00")
+        self.now += 14 * 60
+        self.app._tick()
+        self.assertEqual(self.app.ui.gap, work_anchor)
+        self.app._observe(web_snapshot(self.now))
+        self.assertIn("上一轮计划内刷网页已到时间", self.app.ui.cards[-1][1])
+        self.assertEqual(self.app.ui.gap, work_anchor)
+
+    def test_browse_countdown_survives_wrap_up_and_restarts_from_ledger(self):
+        self.app._save_manual_browse_plan(15, "读两页", False)
+        self.app._enter_wrap_up(notify=False)
+        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 15:00")
+        self.now += 28
+        restarted = main.App(self.app.settings, self.ledger, monitoring=True, offline=True)
+        restarted.polling = True
+        self.assertTrue(restarted._is_paused())
+        self.assertIsNone(restarted.ui.gap)
+        restarted._tick()
+        self.assertEqual(restarted.ui.gap, ("计划内刷网页", (), "目标：读两页"))
+        self.assertEqual(restarted.ui.gap_detail, "计划内刷网页 · 14:32")
+        self.now += 1
+        restarted._tick()
+        self.assertEqual(restarted.ui.gap_detail, "计划内刷网页 · 14:31")
+        self.now = restarted.checkpoint.intentional_until
+        restarted._tick()
+        self.assertIsNone(restarted.ui.gap)
 
     def test_browse_and_recall_keep_primary_anchor_with_tiered_gaps(self):
         settings = self.app.settings.journal

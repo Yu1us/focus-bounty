@@ -107,7 +107,6 @@
     "filename_format": "%Y-%m-%d.md",
     "section_heading": "## 工作复盘",
     "todo_heading": "## 今日待办",
-    "concerns_file": "长期关切.md",
     "flow_heading": "## 时间流向"
   }
 }

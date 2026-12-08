@@ -20,6 +20,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 import tkinter as tk
 from typing import TypeVar
+from urllib.parse import quote
 
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
 from config import DEFAULT_CONFIG, Settings, load_config
@@ -27,13 +28,12 @@ from focus import (Block, Goal, GoalSpan, LongAwaySplit, build_block, find_long_
                    recall_penalty, split_by_day, subtract_intervals)
 from hotkey import HotkeyListener
 from journal import (FocusState, TodoItem, append_browse_note, append_exploration_note, append_pseudo_work_correction,
-                     append_todo, complete_todo, daily_note_path, ensure_concerns_file, read_concerns,
-                     read_daily_context_excerpt, read_focus_state, set_focus, toggle_focus_step, toggle_focus_step_waiting,
+                     append_todo, complete_todo, daily_note_path, read_daily_context_excerpt, read_focus_state,
+                     set_focus, toggle_focus_step, toggle_focus_step_waiting,
                      update_todo_meta, upsert_time_flow_summary)
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
-from llm_client import (NOISE_TITLES, ConcernContext, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question,
-                        summarize_trace)
+from llm_client import NOISE_TITLES, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
 from ui_popup import (BROWSE_TITLE, FOCUS_WRITE_ERROR, TITLE, BrowseAction, BrowseStatus, ChoreAction, Desktop,
                       ExploreAction, FocusRefinement, LongAwayAction)
@@ -90,6 +90,14 @@ class BrowsePrompt:
     banner: str
 
 
+def obsidian_open_uri(path: Path) -> str | None:
+    resolved = path.resolve()
+    for parent in resolved.parents:
+        if (parent / ".obsidian").is_dir():
+            return f"obsidian://open?path={quote(resolved.as_posix(), safe='')}"
+    return None
+
+
 def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
     if not spans:
         return "", "", ""
@@ -98,10 +106,10 @@ def _last_work_context(spans: list[Span]) -> tuple[str, str, str]:
 
 
 def _focus_context(state: FocusState, filler: TodoItem | None = None, *, goal: Goal | None = None,
-                   concerns: list[ConcernContext] | None = None, spent_minutes: float = 0.0) -> FocusContext | None:
+                   spent_minutes: float = 0.0) -> FocusContext | None:
     item = state.current
     target = goal if goal is not None else (item.goal if item is not None else Goal())
-    if not (target.title or concerns):
+    if not target.title:
         return None
     if item is not None and item.title != target.title:
         item = None
@@ -110,7 +118,7 @@ def _focus_context(state: FocusState, filler: TodoItem | None = None, *, goal: G
                 next_step=actionable[0] if actionable else "",
                 remaining_steps=[step.text for step in item.steps if not step.done] if item is not None else [],
                 waiting_steps=[step.text for step in item.waiting_steps] if item is not None else [],
-                actionable_steps=actionable, concerns=concerns or [], quadrant=target.quadrant, concern=target.concern,
+                actionable_steps=actionable, quadrant=target.quadrant,
                 budget_minutes=target.budget_minutes, spent_minutes=round(spent_minutes, 1),
                 lightweight_todos=[todo.title for todo in state.lightweight_todos],
                 active_filler=filler.title if filler is not None else "")
@@ -171,6 +179,7 @@ class App:
         self.active_filler: TodoItem | None = None
         self._filler_title_count = 0
         self._gap_day = datetime.fromtimestamp(time()).date()
+        self._browse_anchor_active = False
         self.capture_paused = Event()
         self.capture_lock = Lock()
         if self._is_paused() or (self.checkpoint is not None and self.checkpoint.explore_started_at):
@@ -247,7 +256,6 @@ class App:
                 ("记一条待办...", self._add_todo),
                 (self._browse_menu_text, self._show_browse_manager),
                 ("打开今日日记", self._open_today_journal),
-                ("打开长期关切", self._open_concerns),
                 None,
                 ("积分账本", ledger_submenu),
                 ("查看统计", self._show_stats),
@@ -314,6 +322,10 @@ class App:
                 self._resume_tracking(automatic=True)
             if self.checkpoint.explore_started_at:
                 self._observe_exploration(now)
+            elif self.checkpoint.intentional_until > now:
+                self._show_browse_anchor(now)
+            elif self._browse_anchor_active:
+                self._sync_gap_anchor()
             paused = self._is_paused(now)
             if paused:
                 self.capture_paused.set()
@@ -528,7 +540,7 @@ class App:
         self.frames = deque(((ts, frame) for ts, frame in self.frames if ts >= cutoff), maxlen=4)
         return replace(snapshot, work=current_work)
 
-    def _start_exploration(self, title: str, budget_minutes: int | None = None, concern: str = "") -> bool:
+    def _start_exploration(self, title: str, budget_minutes: int | None = None) -> bool:
         title = " ".join(title.split())
         if not title or not self.monitoring:
             return False
@@ -542,9 +554,9 @@ class App:
         budget = budget_minutes or 10
         until = now + budget * 60
         with self.capture_lock:
-            self.ledger.set_explore_state(now, until, title, budget, concern=concern)
+            self.ledger.set_explore_state(now, until, title, budget)
             self.checkpoint = replace(self.checkpoint, explore_started_at=now, explore_until=until, explore_title=title,
-                                      explore_budget_minutes=budget, explore_overruns=0, explore_concern=concern)
+                                      explore_budget_minutes=budget, explore_overruns=0)
             self.capture_paused.set()
             self.explore_revision += 1
         self.explore_conclusion = ""
@@ -571,6 +583,7 @@ class App:
         return f"⏳ {label}：{title}（{sign}{minutes:02d}:{seconds:02d}）"
 
     def _show_exploration_anchor(self, now: float) -> None:
+        self._browse_anchor_active = False
         start = self.checkpoint.explore_started_at
         overdue = now >= self.checkpoint.explore_until
         actions = [("立即收口", self._open_explore_closeout)] if overdue else [
@@ -614,8 +627,7 @@ class App:
         if action in ("extend_5", "extend_10"):
             until = max(cp.explore_until, now) + (300 if action == "extend_5" else 600)
             count = cp.explore_overruns + 1
-            self.ledger.set_explore_state(start, until, cp.explore_title, cp.explore_budget_minutes, count,
-                                          concern=cp.explore_concern)
+            self.ledger.set_explore_state(start, until, cp.explore_title, cp.explore_budget_minutes, count)
             self.checkpoint = replace(cp, explore_until=until, explore_overruns=count)
             self.explore_remind_at = 0.0
             self._show_exploration_anchor(now)
@@ -632,7 +644,7 @@ class App:
         if not self.ledger.clear_explore_state(now, expected_start=start):
             return
         self.checkpoint = replace(cp, explore_started_at=0.0, explore_until=0.0, explore_title="",
-                                  explore_budget_minutes=0, explore_overruns=0, explore_concern="")
+                                  explore_budget_minutes=0, explore_overruns=0)
         self.explore_revision += 1
         if self.explore_open:
             self.ui.close_timebox()
@@ -644,7 +656,7 @@ class App:
             self.capture_paused.clear()
         append_exploration_note(self.settings.journal, title=cp.explore_title, started_at=start, ended_at=now,
                                 budget_minutes=cp.explore_budget_minutes, overruns=cp.explore_overruns,
-                                conclusion=self.explore_conclusion, concern=cp.explore_concern)
+                                conclusion=self.explore_conclusion)
         hour = self.settings.triggers.day_start_hour
         day, today = logical_day(start, hour), logical_day(now, hour)
         while day < today:
@@ -843,6 +855,8 @@ class App:
         if muted != checkpoint.browse_muted_until or until != checkpoint.intentional_until:
             self._save_browse_state(replace(checkpoint, browse_muted_until=muted, intentional_until=until,
                                             intentional_note=checkpoint.intentional_note if until else ""))
+        if until != checkpoint.intentional_until:
+            self._sync_gap_anchor()
 
     def _tracking_label(self, now: float) -> str:
         text = self.aw_problem or self.tracking_text
@@ -892,6 +906,7 @@ class App:
             self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
             self.intentional_work_since = None
             self.distraction_resume_at = until
+            self._sync_gap_anchor()
             if allowed and web:
                 self.browse_renewals += 1
                 self._start_browse(snapshot, progress=progress, renewal_note=note)
@@ -1097,7 +1112,7 @@ class App:
         if (item is not None and item.quadrant == "explore" and not self.checkpoint.explore_started_at
                 and not (self.quiz or self.manual or self.ui.modal)):
             if update_todo_meta(self.settings.journal, item.line_index, state.when, expected=item, clear_focus=True):
-                self._start_exploration(item.title, item.budget_minutes, item.concern)
+                self._start_exploration(item.title, item.budget_minutes)
                 state = read_focus_state(self.settings.journal, state.when)
                 item = state.current
         self._remember_goal(state, snapshot.now)
@@ -1245,10 +1260,10 @@ class App:
                          wake: bool = False) -> TodoItem | None:
         now = time()
         today = datetime.fromtimestamp(now)
-        if today.date() != self._gap_day:
+        new_day = today.date() != self._gap_day
+        if new_day:
             self._gap_day = today.date()
             self.active_filler = None
-            self.ui.close_gap_anchor()
         journal = self.settings.journal
         if state is None or state.when.date() != today.date():
             state = read_focus_state(journal, today)
@@ -1264,6 +1279,10 @@ class App:
         if self.checkpoint is not None and self.checkpoint.explore_started_at:
             self._show_exploration_anchor(now)
             return filler
+        if self.monitoring and self.checkpoint.intentional_until > now:
+            self._show_browse_anchor(now)
+            return filler
+        self._browse_anchor_active = False
         waiting = focus.waiting_steps if focus is not None else ()
         if not self.monitoring or self._is_paused(now) or focus is None or not (waiting or filler):
             self.ui.close_gap_anchor()
@@ -1301,7 +1320,7 @@ class App:
         detail = focus.goal.description(self._focus_minutes(focus)) if focus.budget_minutes else focus.goal.description()
         self.ui.update_gap_anchor(focus.title, tuple(step.text for step in waiting), cue,
                                   [(text, lambda run=run: self.actions.put(run)) for text, run in actions],
-                                  wake=wake, **({"detail": detail} if detail else {}))
+                                  wake=wake or new_day, **({"detail": detail} if detail else {}))
         return filler
 
     def _toggle_panel(self) -> None:
@@ -1322,7 +1341,6 @@ class App:
             focus_minutes=self._focus_minutes, start_exploration=self._start_exploration,
             exploration_status=self._exploration_status,
             finish_exploration=lambda: self._finish_exploration(self.checkpoint.explore_started_at),
-            open_concerns=self._open_concerns if journal.enabled else None,
         )
 
     def _show_stats(self) -> None:
@@ -1333,7 +1351,14 @@ class App:
         self.ui.info("账本变动记录", self.ledger.redemptions_text(self.settings.reward_unit))
 
     @staticmethod
-    def _open_file(path: Path) -> None:
+    def _open_note(path: Path) -> None:
+        uri = obsidian_open_uri(path)
+        if uri is not None:
+            try:
+                os.startfile(uri)
+                return
+            except OSError as exc:
+                log.warning("Obsidian 打开日记失败 | %s | %s", path.name, exc)
         os.startfile(path)
 
     def _open_today_journal(self) -> None:
@@ -1351,20 +1376,9 @@ class App:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("a", encoding="utf-8"):
                     pass
-            self._open_file(path)
+            self._open_note(path)
         except OSError as exc:
             self.ui.notify(title, f"无法打开今日日记 {path.name}。{exc}")
-
-    def _open_concerns(self) -> None:
-        title = "打开长期关切"
-        path = ensure_concerns_file(self.settings.journal)
-        if path is None:
-            self.ui.notify(title, "未找到长期关切文件，请检查 Obsidian 日记配置。")
-            return
-        try:
-            self._open_file(path)
-        except OSError as exc:
-            self.ui.notify(title, f"无法打开 {path.name}。{exc}")
 
     def _add_todo(self) -> None:
         if not self.settings.journal.enabled:
@@ -1374,11 +1388,10 @@ class App:
         if text is not None:
             self._record_todo(text)
 
-    def _record_todo(self, text: str, *, quadrant: str | None = None, budget_minutes: int | None = None,
-                     concern: str | None = None) -> bool:
+    def _record_todo(self, text: str, *, quadrant: str | None = None, budget_minutes: int | None = None) -> bool:
         if not text.strip():
             return False
-        path = append_todo(self.settings.journal, text, quadrant=quadrant, budget_minutes=budget_minutes, concern=concern)
+        path = append_todo(self.settings.journal, text, quadrant=quadrant, budget_minutes=budget_minutes)
         message = f"已记入 {path.name}" if path is not None else "未能写入今天的 Obsidian 日记。"
         self.ui.notify("记一条待办", message)
         if path is not None:
@@ -1415,8 +1428,8 @@ class App:
                             local_time=f"{local_time:%H:%M}", trace=block.trace if block else None,
                             current_window=current_window, daily_note=read_daily_context_excerpt(journal, local_time),
                             user_note=details.feedback, kept_steps=details.kept_steps,
-                            discarded_steps=details.discarded_steps, concerns=read_concerns(journal),
-                            quadrant=focus.quadrant, concern=focus.concern, budget_minutes=focus.budget_minutes),
+                            discarded_steps=details.discarded_steps,
+                            quadrant=focus.quadrant, budget_minutes=focus.budget_minutes),
             complete,
             lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没理出来，请稍后再试。"),
             dispatch=None if refinement is None else lambda callback: callback(),
@@ -1459,6 +1472,15 @@ class App:
             self._end_browse_plan, lambda muted: self._set_browse_muted(time(), muted), enqueue=self.actions.put,
         )
 
+    def _show_browse_anchor(self, now: float, *, wake: bool = False) -> None:
+        self._browse_anchor_active = True
+        minutes, seconds = divmod(ceil(self.checkpoint.intentional_until - now), 60)
+        title = "计划内刷网页"
+        note = self.checkpoint.intentional_note
+        self.ui.update_gap_anchor(title, (), f"目标：{note}" if note else "", [],
+                                  wake=wake, detail=f"{title} · {minutes:02d}:{seconds:02d}",
+                                  compact=True, on_click=self._show_browse_manager)
+
     def _set_browse_plan(self, now: float, minutes: int, note: str, *, extend: bool = False) -> float:
         start = max(now, self.checkpoint.intentional_until) if extend else now
         until = min(start + minutes * 60, self._next_day_boundary(now))
@@ -1466,6 +1488,8 @@ class App:
         self.intentional_work_since = None
         self._dismiss_distraction_quiz()
         self._clear_followup()
+        if not self.checkpoint.explore_started_at:
+            self._show_browse_anchor(now, wake=True)
         return until
 
     @staticmethod
@@ -1474,7 +1498,7 @@ class App:
             return f"计划内刷网页 {minutes} 分钟"
         return f"计划内刷网页至 {datetime.fromtimestamp(until):%H:%M}"
 
-    def _save_manual_browse_plan(self, minutes: int, note: str, extend: bool) -> str:
+    def _save_manual_browse_plan(self, minutes: int, note: str, extend: bool) -> str | None:
         now = time()
         previous = self.checkpoint.intentional_until
         until = self._set_browse_plan(now, minutes, note, extend=extend)
@@ -1485,17 +1509,16 @@ class App:
                            context_note="", question="", answer=note, when=datetime.fromtimestamp(now))
         self.next_poll = 0
         self._tracking_status(now=now)
-        end = f"至 {datetime.fromtimestamp(until):%H:%M}"
-        if extend:
-            return f"已延长计划内刷网页（{end}）" if until > previous else f"已到今日上限（{end}），已保存收尾目标"
-        action = "更新" if previous > now else "开始"
-        return f"已{action}计划内刷网页（{end}）"
+        if extend and until <= previous:
+            return f"已到今日上限（至 {datetime.fromtimestamp(until):%H:%M}），已保存收尾目标"
+        return None
 
     def _clear_browse_plan(self, now: float) -> None:
         self._save_browse_state(replace(self.checkpoint, intentional_until=0.0, intentional_note=""))
         self.browse_renewals = 0
         self.intentional_work_since = None
         self.distraction_resume_at = now
+        self._sync_gap_anchor()
 
     def _end_browse_plan(self) -> str:
         now = time()
@@ -1543,7 +1566,6 @@ class App:
     def _enter_wrap_up(self, *, notify: bool = True, reason: str = "") -> str:
         if self.checkpoint.explore_started_at:
             self._finish_exploration(self.checkpoint.explore_started_at, return_window=False)
-        self.ui.close_gap_anchor()
         self._clear_followup()
         self._close_long_away_split()
         self._close_chore_prompt()
@@ -1554,6 +1576,7 @@ class App:
         new_anchor = max(self.checkpoint.anchor, now)
         self.ledger.set_pause(self.checkpoint, resume_at, new_anchor)
         self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=resume_at)
+        self._sync_gap_anchor()
         self.intentional_work_since = None
         self.latest = None
         self.capture_paused.set()
@@ -1727,9 +1750,7 @@ class App:
         if quiz.goal is None and quiz.focus.current is not None:
             quiz.goal = quiz.focus.current.goal
             quiz.spent_minutes = self._focus_minutes(quiz.focus.current)
-        concerns: list[ConcernContext] = [{"name": item.name, "detail": item.detail}
-                                          for item in read_concerns(self.settings.journal)]
-        quiz.focus_context = _focus_context(quiz.focus, self._filler_for(quiz.focus), goal=quiz.goal, concerns=concerns,
+        quiz.focus_context = _focus_context(quiz.focus, self._filler_for(quiz.focus), goal=quiz.goal,
                                             spent_minutes=quiz.spent_minutes)
         recall_trigger = quiz.recall.trigger if quiz.recall else ""
 
@@ -1975,7 +1996,7 @@ class App:
         if item is None or state.when.date() != datetime.fromtimestamp(time()).date():
             return
         if item.quadrant == "explore":
-            self._start_exploration(item.title, item.budget_minutes, item.concern)
+            self._start_exploration(item.title, item.budget_minutes)
             return
         if set_focus(self.settings.journal, item.line_index, state.when, expected=item) is None:
             self.ui.notify("切换焦点", FOCUS_WRITE_ERROR)

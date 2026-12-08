@@ -96,11 +96,9 @@ FLOW_LABELS = {
 
 class TimeFlowData(TypedDict):
     quadrants: dict[str, float]
-    concerns: dict[str, float]
     total_seconds: float
     explore_overruns: int
     quadrant_percentages: dict[str, float]
-    concern_percentages: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -118,7 +116,6 @@ class Checkpoint:
     explore_title: str = ""
     explore_budget_minutes: int = 0
     explore_overruns: int = 0
-    explore_concern: str = ""
 
 
 @dataclass(frozen=True)
@@ -169,7 +166,7 @@ class Ledger:
             row = self.db.execute(
                 "SELECT anchor, deduction_seconds, last_recall_at, last_signal, paused_until, "
                 "browse_muted_until, intentional_until, intentional_note, explore_started_at, explore_until, "
-                "explore_title, explore_budget_minutes, explore_overruns, explore_concern FROM tracking"
+                "explore_title, explore_budget_minutes, explore_overruns FROM tracking"
             ).fetchone()
         return Checkpoint(*row)
 
@@ -181,13 +178,13 @@ class Ledger:
             )
 
     def set_explore_state(self, started_at: float, until: float, title: str, budget_minutes: int,
-                          overruns: int = 0, *, concern: str = "") -> None:
+                          overruns: int = 0) -> None:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO tracking (id, anchor) VALUES (1, ?)", (started_at,))
             self.db.execute(
                 "UPDATE tracking SET explore_started_at = ?, explore_until = ?, explore_title = ?, "
-                "explore_budget_minutes = ?, explore_overruns = ?, explore_concern = ? WHERE id = 1",
-                (started_at, until, title, budget_minutes, overruns, concern),
+                "explore_budget_minutes = ?, explore_overruns = ?, explore_concern = '' WHERE id = 1",
+                (started_at, until, title, budget_minutes, overruns),
             )
 
     def clear_explore_state(self, ended_at: float | None = None, *, expected_start: float | None = None) -> bool:
@@ -199,8 +196,7 @@ class Ledger:
             start = row["explore_started_at"]
             if ended_at is not None and ended_at > start:
                 self._insert_focus_segment("explore", start, ended_at, ended_at - start,
-                                           Goal(row["explore_title"], "explore", row["explore_concern"],
-                                                row["explore_budget_minutes"]),
+                                           Goal(row["explore_title"], "explore", row["explore_budget_minutes"]),
                                            row["explore_overruns"])
             self.db.execute(
                 "UPDATE tracking SET explore_started_at = 0, explore_until = 0, explore_title = '', "
@@ -211,16 +207,16 @@ class Ledger:
     def _insert_focus_segment(self, kind: str, started_at: float, ended_at: float, duration_seconds: float,
                               goal: Goal, overrun_count: int = 0, work_id: int | None = None) -> int:
         return self.db.execute(
-            "INSERT INTO focus_segments (kind, started_at, ended_at, duration_seconds, title, quadrant, concern, "
-            "budget_minutes, overrun_count, work_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (kind, started_at, ended_at, duration_seconds, goal.title, goal.quadrant, goal.concern,
+            "INSERT INTO focus_segments (kind, started_at, ended_at, duration_seconds, title, quadrant, "
+            "budget_minutes, overrun_count, work_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (kind, started_at, ended_at, duration_seconds, goal.title, goal.quadrant,
              goal.budget_minutes or 0, overrun_count, work_id),
         ).lastrowid
 
     def record_focus_segment(self, kind: str, started_at: float, ended_at: float, duration_seconds: float | None = None,
-                             *, title: str = "", quadrant: str = "", concern: str = "", budget_minutes: int | None = None,
+                             *, title: str = "", quadrant: str = "", budget_minutes: int | None = None,
                              overrun_count: int = 0, work_id: int | None = None) -> int:
-        goal = Goal(title, quadrant or ("explore" if kind == "explore" else ""), concern, budget_minutes)
+        goal = Goal(title, quadrant or ("explore" if kind == "explore" else ""), budget_minutes)
         with self.db:
             return self._insert_focus_segment(kind, started_at, ended_at,
                                               ended_at - started_at if duration_seconds is None else duration_seconds,
@@ -288,12 +284,12 @@ class Ledger:
             result = self.db.execute(
                 """INSERT INTO work (kind, trigger_type, status, started_at, ended_at, raw_seconds,
                    deduction_seconds, main_app, trace, questions, answers, comment,
-                   focus_title, quadrant, concern, budget_minutes, goal_spans)
-                   VALUES ('settlement', ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   focus_title, quadrant, budget_minutes, goal_spans)
+                   VALUES ('settlement', ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (trigger, block.start, block.end, block.raw_seconds, checkpoint.deduction if checkpoint else 0,
                  block.main_app, serialize(block.trace), serialize(questions or []), serialize(answers or []), comment,
-                 goal.title, goal.quadrant, goal.concern, goal.budget_minutes or 0,
-                 serialize([(start, end, meta.title, meta.quadrant, meta.concern, meta.budget_minutes)
+                 goal.title, goal.quadrant, goal.budget_minutes or 0,
+                 serialize([(start, end, meta.title, meta.quadrant, meta.budget_minutes)
                             for start, end, meta in goal_spans or tuple(
                                 (start, end, goal) for start, end in block.intervals
                             )])),
@@ -303,7 +299,7 @@ class Ledger:
     def pending(self, record_id: int) -> Pending:
         row = self.db.execute(
             "SELECT id, trace, questions, answers, started_at, ended_at, raw_seconds, "
-            "focus_title, quadrant, concern, budget_minutes "
+            "focus_title, quadrant, budget_minutes "
             "FROM work WHERE id = ? AND status = 'pending'",
             (record_id,),
         ).fetchone()
@@ -311,7 +307,7 @@ class Ledger:
             raise ValueError(f"找不到待验证账目 #{record_id}")
         return Pending(row["id"], json.loads(row["trace"]), json.loads(row["questions"]), json.loads(row["answers"]),
                        row["started_at"], row["ended_at"], row["raw_seconds"],
-                       Goal(row["focus_title"], row["quadrant"], row["concern"], row["budget_minutes"] or None))
+                       Goal(row["focus_title"], row["quadrant"], row["budget_minutes"] or None))
 
     def pending_text(self) -> str:
         rows = self.db.execute("SELECT id, ended_at, raw_seconds, main_app, comment FROM work "
@@ -357,11 +353,11 @@ class Ledger:
             result = self.db.execute(
                 """INSERT INTO work (kind, trigger_type, status, started_at, ended_at, raw_seconds,
                    deduction_seconds, main_app, trace, questions, answers, ratio, credited_seconds,
-                   reward_cents, comment, focus_title, quadrant, concern, budget_minutes)
-                   VALUES ('settlement', ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   reward_cents, comment, focus_title, quadrant, budget_minutes)
+                   VALUES ('settlement', ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, ?, ?)""",
                 (trigger, status, block.start, block.end, raw, checkpoint.deduction,
                  block.main_app, serialize(block.trace), ratio, credited, cents, comment,
-                 goal.title, goal.quadrant, goal.concern, goal.budget_minutes or 0),
+                 goal.title, goal.quadrant, goal.budget_minutes or 0),
             )
             for start, end, seconds, meta in segments:
                 self._insert_focus_segment("explore" if meta.quadrant == "explore" else "work",
@@ -382,8 +378,7 @@ class Ledger:
 
     def settle(self, record_id: int, status: str, ratio: float, grade: Grade | None = None,
                *, comment: str | None = None, focus_title: str | None = None, quadrant: str | None = None,
-               concern: str | None = None, budget_minutes: int | None = None,
-               pseudo_work: bool = False) -> tuple[float, int]:
+               budget_minutes: int | None = None, pseudo_work: bool = False) -> tuple[float, int]:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute("SELECT * FROM work WHERE id = ? AND status = 'pending'",
@@ -394,11 +389,12 @@ class Ledger:
             def override(meta: Goal) -> Goal:
                 return Goal(meta.title if focus_title is None else focus_title,
                             meta.quadrant if quadrant is None else quadrant,
-                            meta.concern if concern is None else concern,
                             meta.budget_minutes if budget_minutes is None else budget_minutes)
 
-            goal = override(Goal(row["focus_title"], row["quadrant"], row["concern"], row["budget_minutes"] or None))
-            spans = tuple((start, end, override(Goal(*meta))) for start, end, *meta in json.loads(row["goal_spans"]))
+            goal = override(Goal(row["focus_title"], row["quadrant"], row["budget_minutes"] or None))
+            # Older goal spans have a legacy field before the final budget value.
+            spans = tuple((start, end, override(Goal(title, category, metadata[-1])))
+                          for start, end, title, category, *metadata in json.loads(row["goal_spans"]))
             segments = self._work_segments(row["started_at"], row["ended_at"], row["raw_seconds"], goal, spans)
             raw = sum(seconds for _, _, seconds, meta in segments if meta.quadrant != "explore")
             if not raw and goal.quadrant == "explore":
@@ -408,11 +404,11 @@ class Ledger:
             final_comment = comment if comment is not None else (grade.comment if grade else "")
             self.db.execute(
                 "UPDATE work SET status = ?, score = ?, ratio = ?, raw_seconds = ?, credited_seconds = ?, "
-                "reward_cents = ?, comment = ?, focus_title = ?, quadrant = ?, concern = ?, budget_minutes = ?, "
+                "reward_cents = ?, comment = ?, focus_title = ?, quadrant = ?, budget_minutes = ?, "
                 "pseudo_work = ?, original_status = ?, original_credited_seconds = ?, original_reward_cents = ?, "
                 "goal_spans = '[]' WHERE id = ?",
                 ("pseudo_work" if pseudo_work else status, grade.score if grade else None, ratio, raw, credited,
-                 cents, final_comment, goal.title, goal.quadrant, goal.concern, goal.budget_minutes or 0, int(pseudo_work),
+                 cents, final_comment, goal.title, goal.quadrant, goal.budget_minutes or 0, int(pseudo_work),
                  status if pseudo_work else "", original_credited if pseudo_work else 0, original_cents if pseudo_work else 0,
                  record_id),
             )
@@ -531,23 +527,22 @@ class Ledger:
 
     def time_flow_data(self, start_ts: float, end_ts: float) -> TimeFlowData:
         quadrants = dict.fromkeys(FLOW_LABELS, 0.0)
-        concerns: dict[str, float] = {}
         overruns = 0
         rows = self.db.execute(
-            """SELECT kind, quadrant, concern, started_at, ended_at, duration_seconds, overrun_count
+            """SELECT kind, quadrant, started_at, ended_at, duration_seconds, overrun_count
                FROM focus_segments WHERE ended_at > :start AND started_at < :end
                UNION ALL
-               SELECT 'work', '', '', started_at, ended_at, raw_seconds, 0 FROM work AS w
+               SELECT 'work', '', started_at, ended_at, raw_seconds, 0 FROM work AS w
                WHERE kind = 'settlement' AND status NOT IN ('pending', 'explore')
                AND ended_at > :start AND started_at < :end
                AND NOT EXISTS (SELECT 1 FROM focus_segments WHERE work_id = w.id)
                UNION ALL
-               SELECT 'explore', 'explore', explore_concern, explore_started_at, :now,
+               SELECT 'explore', 'explore', explore_started_at, :now,
                       :now - explore_started_at, explore_overruns
                FROM tracking WHERE explore_started_at > 0 AND explore_started_at < :end AND :now > :start""",
             {"start": start_ts, "end": end_ts, "now": time()},
         )
-        for kind, quadrant, concern, start, end, seconds, count in rows:
+        for kind, quadrant, start, end, seconds, count in rows:
             overlap = min(end, end_ts) - max(start, start_ts)
             if overlap <= 0:
                 continue
@@ -555,15 +550,12 @@ class Ledger:
                         else "unclassified") if kind == "work" else kind
             duration = seconds * overlap / (end - start)
             quadrants[category] += duration
-            if concern and kind != "pseudo_work":
-                concerns[concern] = concerns.get(concern, 0.0) + duration
             if kind == "explore" and start_ts < end <= end_ts:
                 overruns += count
         total = sum(quadrants.values())
         return TimeFlowData(
-            quadrants=quadrants, concerns=concerns, total_seconds=total, explore_overruns=overruns,
+            quadrants=quadrants, total_seconds=total, explore_overruns=overruns,
             quadrant_percentages={key: seconds * 100 / total if total else 0.0 for key, seconds in quadrants.items()},
-            concern_percentages={key: seconds * 100 / total for key, seconds in concerns.items()} if total else {},
         )
 
     def _time_flow_lines(self, start_ts: float, end_ts: float, prefix: str) -> list[str]:
@@ -574,10 +566,6 @@ class Ledger:
             share = data["quadrant_percentages"][key]
             suffix = f" · 超时续期 {data['explore_overruns']} 次" if key == "explore" else ""
             lines.append(f"{prefix}{label} {minutes:.1f} 分钟（{share:.0f}%）{suffix}")
-        if data["concerns"]:
-            lines.extend(("", "长期关切"))
-            for name, seconds in sorted(data["concerns"].items(), key=lambda row: (-row[1], row[0])):
-                lines.append(f"{prefix}{name} {seconds / 60:.1f} 分钟（{data['concern_percentages'][name]:.0f}%）")
         return lines
 
     def time_flow_text(self, start_ts: float, end_ts: float) -> str:

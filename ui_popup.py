@@ -20,7 +20,7 @@ import pystray
 from config import BrowseGuardSettings, JournalSettings
 from focus import QUADRANT_LABELS, Goal, parse_budget
 from journal import (FocusState, TodoItem, append_focus_step, append_focus_steps, append_todo, apply_focus_analysis,
-                     complete_focus, complete_todo, defer_focus, drop_focus, read_concerns, read_focus_state, set_focus,
+                     complete_focus, complete_todo, defer_focus, drop_focus, read_focus_state, set_focus,
                      toggle_focus_step, toggle_focus_step_waiting, toggle_todo_lightweight)
 from ledger import amount_text
 from llm_client import FocusAnalysis, Grade, Question
@@ -67,8 +67,7 @@ SWP_SHOWWINDOW = 0x0040
 
 
 class RecordTodo(Protocol):
-    def __call__(self, text: str, *, quadrant: str | None = None, budget_minutes: int | None = None,
-                 concern: str | None = None) -> bool: ...
+    def __call__(self, text: str, *, quadrant: str | None = None, budget_minutes: int | None = None) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -112,20 +111,46 @@ def _show_noactivate_topmost(window: tk.Toplevel) -> None:
         window.deiconify()
 
 
-def _bind_anchor_drag(window: tk.Toplevel, *widgets: tk.Widget) -> None:
+def _bind_anchor_drag(window: tk.Toplevel, *widgets: tk.Widget, on_click: Callable[[], None] | None = None,
+                      on_move: Callable[[int, int], None] | None = None) -> None:
+    press: tuple[int, int] | None = None
     origin = (0, 0)
+    dragging = False
 
     def start(event) -> None:
-        nonlocal origin
-        origin = (event.x_root - window.winfo_x(), event.y_root - window.winfo_y())
+        nonlocal press, origin, dragging
+        press = (event.x_root, event.y_root)
+        origin = (window.winfo_x(), window.winfo_y())
+        dragging = False
 
     def drag(event) -> None:
-        x, y = max(0, event.x_root - origin[0]), max(0, event.y_root - origin[1])
+        nonlocal dragging
+        if press is None:
+            return
+        dx, dy = event.x_root - press[0], event.y_root - press[1]
+        if not dragging and dx * dx + dy * dy <= 4 ** 2:
+            return
+        dragging = True
+        x, y = max(0, origin[0] + dx), max(0, origin[1] + dy)
         window.geometry(f"+{x}+{y}")
+        if on_move is not None:
+            on_move(x, y)
+
+    def release(event) -> None:
+        nonlocal press
+        if press is None:
+            return
+        drag(event)
+        press = None
+        if not dragging and on_click is not None:
+            on_click()
 
     for widget in widgets:
         widget.bind("<ButtonPress-1>", start)
         widget.bind("<B1-Motion>", drag)
+        if on_click is not None:
+            widget.configure(cursor="hand2")
+            widget.bind("<ButtonRelease-1>", release)
 
 
 def _app_icon_image() -> Image.Image:
@@ -316,7 +341,7 @@ class Desktop:
         self._busy_bar: ttk.Progressbar | None = None
         self._gap_window: tk.Toplevel | None = None
         self._gap_position: tuple[int, int] | None = None
-        self._gap_signature: tuple[str, tuple[str, ...], str, tuple[str, ...], bool, bool] | None = None
+        self._gap_signature: tuple[str, tuple[str, ...], str, tuple[str, ...], bool, bool, bool] | None = None
         self._gap_detail: tk.Label | None = None
         self._gap_snoozed = False
         self._gap_actions: list[tuple[str, Callable[[], None]]] = []
@@ -712,11 +737,9 @@ class Desktop:
     def _confirm_focus_analysis(
         self, focus: TodoItem, analysis: FocusAnalysis,
         reanalyze: Callable[[FocusRefinement, Callable[[FocusAnalysis | str], None]], None],
-        is_current: Callable[[], bool],
-        *, concerns: tuple[str, ...] = (), allow_exploration: bool = False,
+        is_current: Callable[[], bool], *, allow_exploration: bool = False,
     ) -> tuple[FocusDecision, FocusAnalysis, tuple[str, ...]] | None:
-        return self._edit_focus_steps(focus, analysis, reanalyze, is_current, concerns=concerns,
-                                      allow_exploration=allow_exploration)
+        return self._edit_focus_steps(focus, analysis, reanalyze, is_current, allow_exploration=allow_exploration)
 
     def _confirm_extracted_steps(
         self, focus: TodoItem, steps: tuple[str, ...],
@@ -729,8 +752,7 @@ class Desktop:
     def _edit_focus_steps(
         self, focus: TodoItem, draft: _FocusDraft,
         rework: Callable[[FocusRefinement, Callable[[_FocusDraft | str], None]], None],
-        is_current: Callable[[], bool],
-        *, concerns: tuple[str, ...] = (), allow_exploration: bool = False,
+        is_current: Callable[[], bool], *, allow_exploration: bool = False,
     ) -> tuple[FocusDecision, _FocusDraft, tuple[str, ...]] | None:
         chosen: tuple[FocusDecision, _FocusDraft, tuple[str, ...]] | None = None
         latest = draft
@@ -756,10 +778,8 @@ class Desktop:
                         minutes.focus_set()
                         return
                     selected = "explore" if action == "explore" else quadrant_keys.get(quadrant_value.get(), "")
-                    selected_concern = concern_value.get()
-                    chosen = (action, replace(latest, suggested_quadrant=selected,
-                                              suggested_concern="" if selected_concern == "不关联" else selected_concern,
-                                              suggested_budget_minutes=budget), step_texts(True))
+                    chosen = (action, replace(latest, suggested_quadrant=selected, suggested_budget_minutes=budget),
+                              step_texts(True))
                     window.destroy()
                     return
                 chosen = (action, latest, step_texts(True) if action == "adopt" else ())
@@ -779,14 +799,11 @@ class Desktop:
                 meta.pack(fill="x", padx=12, pady=(0, 6))
                 quadrant_keys = {label: key for key, label in QUADRANT_LABELS.items()}
                 quadrant_value = tk.StringVar(master=window)
-                concern_value = tk.StringVar(master=window)
                 quadrant = ttk.OptionMenu(meta, quadrant_value, "不分类", "不分类", *quadrant_keys)
-                concern_names = tuple(dict.fromkeys(name for name in (*concerns, focus.concern) if name))
-                concern = ttk.OptionMenu(meta, concern_value, "不关联", "不关联", *concern_names)
                 minutes_var = tk.StringVar(master=window)
                 minutes = tk.Spinbox(meta, values=("", 10, 15, 30, 45, 90), width=5, textvariable=minutes_var,
                                      font=PANEL_FONT)
-                for label_text, widget in (("分类", quadrant), ("关联关切", concern), ("预计分钟", minutes)):
+                for label_text, widget in (("分类", quadrant), ("预计分钟", minutes)):
                     tk.Label(meta, text=label_text, fg=PANEL_MUTED, bg=PANEL_CARD, font=PANEL_FONT).pack(side="left")
                     widget.pack(side="left", padx=(3, 8))
             tk.Frame(body, bg=PANEL_BORDER, height=1).pack(fill="x", padx=12, pady=(4, 6))
@@ -944,7 +961,6 @@ class Desktop:
                     verdict.configure(text=analysis.verdict_label, fg=FOCUS_COLORS[analysis.verdict_label])
                     reason.configure(text=analysis.reason)
                     quadrant_value.set(QUADRANT_LABELS.get(analysis.suggested_quadrant or focus.quadrant, "不分类"))
-                    concern_value.set(analysis.suggested_concern or focus.concern or "不关联")
                     budget = analysis.suggested_budget_minutes or focus.budget_minutes
                     minutes_var.set(str(budget) if budget is not None else "")
                 for item in rows:
@@ -1057,10 +1073,9 @@ class Desktop:
                      ] | None = None,
                      sync_focus: Callable[[FocusState, TodoItem | None, bool], TodoItem | None] | None = None,
                      focus_minutes: Callable[[TodoItem], float] | None = None,
-                     start_exploration: Callable[[str, int | None, str], bool] | None = None,
+                     start_exploration: Callable[[str, int | None], bool] | None = None,
                      exploration_status: Callable[[], str] | None = None,
-                     finish_exploration: Callable[[], None] | None = None,
-                     open_concerns: Callable[[], None] | None = None) -> None:
+                     finish_exploration: Callable[[], None] | None = None) -> None:
         if self.close_panel() or self.modal or self.root.grab_current() is not None or self._focus_browse_manager():
             return
         if self.quiz_window_visible():
@@ -1191,22 +1206,20 @@ class Desktop:
 
         quadrant_pick = tk.StringVar(master=window)
         budget_pick = tk.IntVar(master=window)
-        concern_pick = tk.StringVar(master=window)
-        concerns = tuple(item.name for item in read_concerns(focus_settings)) if focus_settings is not None else ()
 
         def entered_goal() -> Goal:
-            return Goal(entry.get(), quadrant_pick.get(), concern_pick.get(), budget_pick.get() or None)
+            return Goal(entry.get(), quadrant_pick.get(), budget_pick.get() or None)
 
         def submit(_event=None) -> str:
             goal = entered_goal()
             if start_exploration is not None and goal.quadrant == "explore":
-                if start_exploration(goal.title, goal.budget_minutes or 10, goal.concern):
+                if start_exploration(goal.title, goal.budget_minutes or 10):
                     self.close_panel()
                 return "break"
             if todo is None:
                 return "break"
-            saved = (todo(goal.title, quadrant=goal.quadrant or None, budget_minutes=goal.budget_minutes,
-                          concern=goal.concern or None) if goal != Goal(goal.title) else todo(goal.title))
+            saved = (todo(goal.title, quadrant=goal.quadrant or None, budget_minutes=goal.budget_minutes)
+                     if goal != Goal(goal.title) else todo(goal.title))
             if saved:
                 self.close_panel()
             return "break"
@@ -1267,15 +1280,6 @@ class Desktop:
             fifteen_minutes.pack(side="left", padx=(0, 2))
             for minutes in (30, 45, 90):
                 pill(budgets, f"{minutes}m", budget_pick, minutes, 0).pack(side="left", padx=(0, 2))
-            if concerns:
-                picker = ttk.Combobox(metadata, state="readonly", values=("关联关切", *concerns), width=11)
-                picker.current(0)
-                picker.bind("<<ComboboxSelected>>", lambda _event: concern_pick.set(picker.get() if picker.current() else ""))
-                picker.pack(side="right")
-            elif open_concerns is not None:
-                exists = focus_settings.concerns_file is not None and focus_settings.concerns_file.is_file()
-                _dialog_button(metadata, "打开长期关切" if exists else "创建长期关切",
-                               lambda: perform(open_concerns), padx=5, pady=2).pack(side="right")
 
         focus_view = None
         filler_view = None
@@ -1374,7 +1378,7 @@ class Desktop:
                     if not _is_today(source) or not any(item.same_snapshot(entry) for entry in current.open_todos):
                         changed(False)
                         return
-                    if start_exploration(item.title, item.budget_minutes, item.concern):
+                    if start_exploration(item.title, item.budget_minutes):
                         self.close_panel()
                     return
                 edit_todo(set_focus, item, source)
@@ -1563,7 +1567,6 @@ class Desktop:
                     return
                 result = self._confirm_focus_analysis(
                     focus, outcome, lambda refinement, complete: analyze_focus(state, complete, refinement), is_current,
-                    concerns=tuple(item.name for item in read_concerns(focus_settings)),
                     allow_exploration=start_exploration is not None and not (
                         exploration_status is not None and exploration_status()
                     ),
@@ -1581,10 +1584,10 @@ class Desktop:
                     path = apply_focus_analysis(
                         focus_settings, verdict_label=latest.verdict_label, reason=latest.reason, steps=steps,
                         when=state.when, expected=focus, quadrant=latest.suggested_quadrant, budget_minutes=budget,
-                        concern=latest.suggested_concern, clear_focus=latest.suggested_quadrant == "explore",
+                        clear_focus=latest.suggested_quadrant == "explore",
                     )
                     if path is not None and decision == "explore" and start_exploration is not None:
-                        if start_exploration(focus.title, budget, latest.suggested_concern):
+                        if start_exploration(focus.title, budget):
                             self.close_panel()
                     finish("" if path is not None else FOCUS_WRITE_ERROR)
                     return
@@ -1603,7 +1606,7 @@ class Desktop:
             goal = entered_goal()
             if goal.title.strip():
                 path = append_todo(focus_settings, goal.title, set_as_focus=True, quadrant=goal.quadrant or None,
-                                   budget_minutes=goal.budget_minutes, concern=goal.concern or None)
+                                   budget_minutes=goal.budget_minutes)
                 if path is not None:
                     entry.delete(0, "end")
                 changed(path is not None)
@@ -1647,8 +1650,6 @@ class Desktop:
 
         footer = tk.Frame(panel, bg=bg)
         footer.pack(fill="x", pady=(10, 0))
-        if open_concerns is not None and concerns:
-            secondary = (*secondary, ("打开长期关切", open_concerns))
         secondary_buttons = []
         for _, action in secondary:
             widget = button(footer, "", lambda action=action: perform(action))
@@ -2410,6 +2411,8 @@ class Desktop:
         window = self._browse_manager_window
         if window is None:
             return False
+        if window.state() == "iconic":
+            window.deiconify()
         window.lift()
         window.focus_force()
         return True
@@ -2424,7 +2427,7 @@ class Desktop:
         window.destroy()
 
     def show_browse_manager(self, settings: BrowseGuardSettings, resume_time: str, read_status: Callable[[], BrowseStatus],
-                            save_plan: Callable[[int, str, bool], str], end_plan: Callable[[], str],
+                            save_plan: Callable[[int, str, bool], str | None], end_plan: Callable[[], str],
                             set_muted: Callable[[bool], str], *, enqueue: Callable[[Callable[[], None]], None]) -> None:
         if self.modal or self._focus_browse_manager():
             return
@@ -2461,16 +2464,13 @@ class Desktop:
         entry = ttk.Entry(plan, textvariable=goal, font=PANEL_FONT)
         entry.pack(fill="x", ipady=3, pady=(4, 0))
 
-        def apply(action: Callable[[], str], *, clear_goal: bool = False) -> None:
+        def apply(action: Callable[[], str | None]) -> None:
             def run() -> None:
                 message = action()
-                if self._browse_manager_window is not window:
-                    return
-                if clear_goal:
-                    goal.set("")
-                    entry.focus_set()
-                feedback.configure(text=message)
-                refresh()
+                if self._browse_manager_window is window:
+                    self.close_browse_manager()
+                if message:
+                    self.notify(BROWSE_TITLE, message)
 
             enqueue(run)
 
@@ -2483,7 +2483,7 @@ class Desktop:
         actions.pack(fill="x", pady=(8, 0))
         start = _dialog_button(actions, "", save, primary=True)
         extend = _dialog_button(actions, f"+{durations[0]}分", lambda: save(True))
-        end = _dialog_button(actions, "提前结束", lambda: apply(end_plan, clear_goal=True))
+        end = _dialog_button(actions, "提前结束", lambda: apply(end_plan))
         for column, btn in enumerate((start, extend, end)):
             btn.grid(row=0, column=column, padx=(0, 6))
 
@@ -2502,8 +2502,7 @@ class Desktop:
         footer.pack(fill="x", pady=(10, 0))
         close = _dialog_button(footer, "关闭", self.close_browse_manager)
         close.pack(side="right")
-        feedback = tk.Label(footer, bg=PANEL_BG, fg=PANEL_GREEN, font=PANEL_FONT, anchor="w")
-        feedback.pack(side="left", fill="x", expand=True)
+        entry.bind("<Return>", lambda _event: save())
         for btn in (start, extend, end, mute_button, close):
             btn.bind("<Return>", lambda _event, btn=btn: btn.invoke())
 
@@ -2799,7 +2798,6 @@ class Desktop:
     def _hide_gap_anchor(self) -> None:
         window = self._gap_window
         if window is not None:
-            self._gap_position = (window.winfo_x(), window.winfo_y())
             self._gap_window = None
             self._gap_detail = None
             self._gap_actions = []
@@ -2812,8 +2810,9 @@ class Desktop:
 
     def update_gap_anchor(self, title: str, waiting: tuple[str, ...], cue: str,
                           actions: list[tuple[str, Callable[[], None]]], *, wake: bool = False,
-                          detail: str = "", exploration: bool = False) -> None:
-        signature = (title, waiting, cue, tuple(text for text, _ in actions), bool(detail), exploration)
+                          detail: str = "", exploration: bool = False, compact: bool = False,
+                          on_click: Callable[[], None] | None = None) -> None:
+        signature = (title, waiting, cue, tuple(text for text, _ in actions), bool(detail), exploration, compact)
         if signature != self._gap_signature:
             self._hide_gap_anchor()
             self._gap_signature = signature
@@ -2836,7 +2835,7 @@ class Desktop:
         scale = window.winfo_fpixels("1i") / 96
         outer = tk.Frame(window, bg=PANEL_GREEN)
         outer.pack(fill="both", expand=True)
-        body = tk.Frame(outer, bg=PANEL_BG, padx=10, pady=7)
+        body = tk.Frame(outer, bg=PANEL_BG, padx=8 if compact else 10, pady=4 if compact else 7)
         body.pack(fill="both", expand=True, padx=(4, 1), pady=1)
         header = tk.Frame(body, bg=PANEL_BG)
         header.pack(fill="x")
@@ -2849,13 +2848,15 @@ class Desktop:
             close = _dialog_button(header, "×", snooze, subtle=True, padx=5, pady=0)
             close.configure(takefocus=False)
             close.pack(side="right")
-        heading = tk.Label(header, text=detail if exploration else f"🎯 {_one_line(title, 70)}", bg=PANEL_BG, fg=PANEL_GREEN,
-                           font=(PANEL_FONT[0], 10, "bold"), wraplength=round(320 * scale), justify="left", anchor="w")
+        detail_in_heading = exploration or compact
+        heading = tk.Label(header, text=detail if detail_in_heading else f"🎯 {_one_line(title, 70)}",
+                           bg=PANEL_BG, fg=PANEL_GREEN, font=(*PANEL_FONT, "bold"),
+                           wraplength=round(320 * scale), justify="left", anchor="w")
         heading.pack(side="left", fill="x", expand=True)
         labels = []
-        if exploration:
+        if detail_in_heading:
             self._gap_detail = heading
-        if detail and not exploration:
+        if detail and not detail_in_heading:
             self._gap_detail = tk.Label(body, text=detail, bg=PANEL_BG, fg=PANEL_MUTED, font=PANEL_FONT,
                                         wraplength=round(350 * scale), justify="left", anchor="w")
             self._gap_detail.pack(fill="x")
@@ -2863,24 +2864,33 @@ class Desktop:
         waiting_cue = f"等待：{_one_line(waiting[0], 80)}" if waiting else ""
         if len(waiting) > 1:
             waiting_cue += f"（共 {len(waiting)} 步）"
-        for text, color in ((waiting_cue, PANEL_MUTED), (cue, PANEL_INK)):
+        for text, color in ((waiting_cue, PANEL_MUTED), (cue, PANEL_MUTED if compact else PANEL_INK)):
             if text:
-                label = tk.Label(body, text=_one_line(text, 120), bg=PANEL_BG, fg=color, font=PANEL_FONT,
-                                 wraplength=round(350 * scale), justify="left", anchor="w")
+                label = tk.Label(body, text=_one_line(text, 24 if compact else 120), bg=PANEL_BG, fg=color,
+                                 font=PANEL_FONT, wraplength=0 if compact else round(350 * scale),
+                                 justify="left", anchor="w")
                 label.pack(fill="x")
                 labels.append(label)
-        controls = tk.Frame(body, bg=PANEL_BG)
-        controls.pack(fill="x", pady=(5, 0))
-        for index, (text, _) in enumerate(actions):
-            button = _dialog_button(controls, text, lambda index=index: self._gap_actions[index][1](), padx=5, pady=1)
-            button.configure(takefocus=False)
-            button.pack(side="left", padx=(0, 4))
+        if actions:
+            controls = tk.Frame(body, bg=PANEL_BG)
+            controls.pack(fill="x", pady=(5, 0))
+            for index, (text, _) in enumerate(actions):
+                button = _dialog_button(controls, text, lambda index=index: self._gap_actions[index][1](), padx=5, pady=1)
+                button.configure(takefocus=False)
+                button.pack(side="left", padx=(0, 4))
 
-        _bind_anchor_drag(window, body, header, heading, *labels)
+        def remember_position(x: int, y: int) -> None:
+            self._gap_position = (x, y)
+
+        _bind_anchor_drag(window, outer, body, header, heading, *labels, on_click=on_click, on_move=remember_position)
         window.update_idletasks()
-        width = max(round(360 * scale), window.winfo_reqwidth())
-        x, y = self._gap_position or (max(12, window.winfo_screenwidth() - width - 24), 18)
-        window.geometry(f"{width}x{window.winfo_reqheight()}+{x}+{y}")
+        width = window.winfo_reqwidth() if compact else max(round(360 * scale), window.winfo_reqwidth())
+        screen_width = window.winfo_screenwidth()
+        x, y = self._gap_position or (max(12, screen_width - width - 24), 18)
+        if x < screen_width:
+            x = min(x, max(0, screen_width - width))
+        position = f"+{x}+{y}"
+        window.geometry(position if compact else f"{width}x{window.winfo_reqheight()}{position}")
         _show_noactivate_topmost(window)
 
     def close_timebox(self) -> None:

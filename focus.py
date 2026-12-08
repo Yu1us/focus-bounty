@@ -32,11 +32,10 @@ def parse_budget(text: str) -> int | None:
 class Goal:
     title: str = ""
     quadrant: str = ""
-    concern: str = ""
     budget_minutes: int | None = None
 
     def description(self, spent_minutes: float = 0, *, compact: bool = False) -> str:
-        parts = [QUADRANT_LABELS.get(self.quadrant, ""), self.concern]
+        parts = [QUADRANT_LABELS.get(self.quadrant, "")]
         if self.budget_minutes is not None:
             spent = int(spent_minutes)
             budget = self.budget_minutes
