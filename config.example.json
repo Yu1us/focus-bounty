@@ -101,12 +101,19 @@
       {"name": "买一件心愿单小件", "cost": 150}
     ]
   },
+  "motivation": {
+    "enabled": true,
+    "min_away_minutes": 30,
+    "max_prompts_per_day": 1,
+    "queue_timeout_minutes": 30
+  },
   "journal": {
     "enabled": false,
     "directory": "",
     "filename_format": "%Y-%m-%d.md",
     "section_heading": "## 工作复盘",
     "todo_heading": "## 今日待办",
-    "flow_heading": "## 时间流向"
+    "flow_heading": "## 时间流向",
+    "motivation_heading": "## 启动记录"
   }
 }

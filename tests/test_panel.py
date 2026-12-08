@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 import tkinter as tk
 from tkinter import ttk
 import unittest
@@ -23,7 +24,7 @@ from focus import build_block
 from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyListener
 from journal import append_todo, daily_note_path, read_focus_state, set_focus
 from ledger import Ledger
-from llm_client import Grade
+from llm_client import FocusAnalysis, FocusQuestion, Grade
 from main import App, Quiz, Recall
 from screen_capture import native
 
@@ -500,6 +501,21 @@ class PanelTests(_AppTestCase):
                 return widget
         self.fail(f"找不到 {kind.__name__} {text!r}")
 
+    def visible_text(self, window):
+        return {widget.cget("text") for widget in self.widgets(window)
+                if isinstance(widget, (tk.Button, tk.Label)) and widget.winfo_ismapped()}
+
+    def visible_entries(self, window):
+        return sorted((widget for widget in self.widgets(window) if isinstance(widget, tk.Entry) and widget.winfo_ismapped()),
+                      key=lambda widget: widget.winfo_rooty())
+
+    def wait_for(self, condition):
+        deadline = monotonic() + 2
+        while not condition() and monotonic() < deadline:
+            self.ui.root.after(10)
+            self.ui.root.update()
+        self.assertTrue(condition(), "界面未在等待时间内更新")
+
     def run_dialog(self, action, inspect):
         root = self.ui.root
         before = set(root.winfo_children())
@@ -656,56 +672,274 @@ class PanelTests(_AppTestCase):
         self.assertIsNone(read_focus_state(self.journal).current)
         self.assertIn("- [x] 整理资料", self.note.read_text(encoding="utf-8"))
 
-    def test_focus_ai_adopts_edited_steps_after_note_lines_shift(self):
-        source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 核对日志\n- [ ] 其他待办\n"
+    def test_focus_opens_for_handwriting_without_model_and_saves_after_note_shifts(self):
+        source = ("## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 核对日志\n  - [ ] 旧复现动作\n  - [ ] 等 CI #等待\n"
+                  "  - [ ] 弃选这个\n  - [ ] 删掉这个\n- [ ] 其他待办\n")
         self.note.write_text(source, encoding="utf-8")
+        self.app.settings = replace(self.app.settings, llm=replace(self.app.settings.llm, api_key=""))
+        self.app.llm.offline = False
         window = self.open_panel()
-        self.widget(tk.Button, "理一下").invoke()
-        moved = "## 工作复盘\n\n新增复盘记录\n\n" + source
-        self.note.write_text(moved, encoding="utf-8")
 
-        def adopt(modal):
-            self.assertEqual(self.note.read_text(encoding="utf-8"), moved)
-            step = self.widget(tk.Entry, window=modal)
-            step.delete(0, "end")
-            step.insert(0, "用 1080p 回放复现卡顿")
-            self.widget(tk.Button, "采纳并写入笔记", window=modal).invoke()
+        def edit(modal):
+            self.assertEqual(modal.title(), "理一下这件事")
+            text = self.visible_text(modal)
+            self.assertIn("▸ 分类 / 预计时间", text)
+            self.assertIn("🎯 修复回放", text)
+            self.assertTrue({"分类", "预计分钟", "重理", "先确认一下"}.isdisjoint(text))
+            self.assertNotIn("AI", " ".join(text))
+            self.assertEqual(str(self.widget(tk.Button, "帮我理", window=modal).cget("state")), "disabled")
+            self.assertFalse(self.widget(tk.Spinbox, window=modal).winfo_ismapped())
+            first, waiting, discarded, removed, blank = self.visible_entries(modal)
+            self.assertEqual([entry.get() for entry in (first, waiting, discarded, removed, blank)],
+                             ["旧复现动作", "等 CI #等待", "弃选这个", "删掉这个", ""])
+            self.assertIs(modal.focus_get(), blank)
+            blank.event_generate("<Return>")
+            self.assertEqual(len(self.visible_entries(modal)), 5)
+            blank.insert(0, "写入回放结论")
+            blank.event_generate("<Return>")
+            modal.update()
+            self.assertIs(modal.focus_get(), self.visible_entries(modal)[-1])
+            self.assertEqual(modal.focus_get().get(), "")
+            self.assertEqual(len(self.visible_entries(modal)), 6)
 
-        self.run_dialog(self.run_action, adopt)
+            first.delete(0, "end")
+            first.insert(0, "用 1080p 回放复现卡顿")
+            first.focus_force()
+            first.event_generate("<Down>")
+            self.assertIs(modal.focus_get(), waiting)
+            waiting.event_generate("<Control-Up>")
+            modal.update()
+            self.assertIs(self.visible_entries(modal)[0], waiting)
+            discarded.focus_force()
+            discarded.event_generate("<Control-slash>")
+            removed.event_generate("<Enter>")
+            delete = self.widget(tk.Button, "×", window=removed.master)
+            self.assertEqual(delete.winfo_manager(), "place")
+            delete.invoke()
+            self.note.write_text("## 工作复盘\n\n新增复盘记录\n\n" + source, encoding="utf-8")
+            self.widget(tk.Button, "保存步骤", window=modal).invoke()
+
+        with patch.object(self.app.llm, "ask_focus_questions") as ask, patch.object(self.app.llm, "analyze_focus") as generate:
+            self.run_dialog(self.widget(tk.Button, "理一下").invoke, edit)
+        ask.assert_not_called()
+        generate.assert_not_called()
         self.assertIs(self.ui._panel_window, window)
         self.widget(tk.Button, "用 1080p 回放复现卡顿")
-        text = self.note.read_text(encoding="utf-8")
-        self.assertIn("新增复盘记录", text)
-        self.assertIn("  - [x] 核对日志\n  - [ ] 用 1080p 回放复现卡顿", text)
-        self.assertIn("- [ ] 其他待办", text)
+        self.assertEqual(self.note.read_text(encoding="utf-8"), (
+            "## 工作复盘\n\n新增复盘记录\n\n## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 核对日志\n"
+            "  - [ ] 等 CI #等待\n  - [ ] 用 1080p 回放复现卡顿\n  - [ ] 写入回放结论\n- [ ] 其他待办\n"
+        ))
 
-    def test_focus_ai_ignores_closed_panel_and_converts_to_exploration(self):
+    def test_focus_metadata_fold_and_ctrl_enter_save(self):
+        append_todo(self.journal, "修复回放 #紧急 @30m", set_as_focus=True)
+        self.open_panel()
+
+        def edit(modal):
+            toggle = self.widget(tk.Button, "▸ 分类 / 预计时间", window=modal)
+            self.assertEqual(toggle.cget("text"), "▸ 分类 / 预计时间（紧急 · 30m）")
+            toggle.invoke()
+            modal.update()
+            self.assertIn("分类", self.visible_text(modal))
+            self.assertIn("预计分钟", self.visible_text(modal))
+            menu = self.widget(ttk.OptionMenu, window=modal)
+            modal.nametowidget(str(menu.cget("menu"))).invoke("长远")
+            budget = self.widget(tk.Spinbox, window=modal)
+            budget.delete(0, "end")
+            budget.insert(0, "45")
+            self.assertEqual(toggle.cget("text"), "▾ 分类 / 预计时间（长远 · 45m）")
+            toggle.invoke()
+            editor, = self.visible_entries(modal)
+            editor.insert(0, "保留这个动作")
+            editor.focus_force()
+            editor.event_generate("<Control-Return>")
+
+        self.run_dialog(self.widget(tk.Button, "理一下").invoke, edit)
+        focus = read_focus_state(self.journal).current
+        self.assertEqual((focus.quadrant, focus.budget_minutes, focus.next_step.text), ("long_term", 45, "保留这个动作"))
+
+    def test_focus_questions_fill_generate_and_refine_without_losing_draft(self):
+        self.note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 核对日志\n  - [ ] 等 CI #等待\n"
+                             "  - [ ] 查旧配置\n- [ ] 交接结果\n", encoding="utf-8")
+        self.open_panel()
+        questions = (FocusQuestion("先查哪个分支？", ("当前分支", "上个发布分支")),
+                     FocusQuestion("对照什么？", ("正常回放", "最小样例")))
+        analysis = FocusAnalysis("do_now", "先复现再确认。", ("等 CI", "核对日志", "查旧配置", "用一条素材重跑"))
+        refined = FocusAnalysis("do_now", "核实结果。", ("用 1080p 重跑", "记录首帧延迟"))
+        with (patch.object(self.app.llm, "ask_focus_questions", return_value=questions) as ask,
+              patch.object(self.app.llm, "analyze_focus", side_effect=(analysis, refined)) as generate):
+            def edit(modal):
+                ask.assert_not_called()
+                generate.assert_not_called()
+                waiting, discarded, draft = self.visible_entries(modal)
+                draft.insert(0, "写下触发条件")
+                discarded.focus_force()
+                discarded.event_generate("<Control-slash>")
+                self.widget(tk.Button, "帮我理", window=modal).invoke()
+                modal.update_idletasks()
+                self.assertIn("正在想问题…", self.visible_text(modal))
+                self.assertEqual(str(self.widget(tk.Button, "保存步骤", window=modal).cget("state")), "disabled")
+                self.wait_for(lambda: "先确认一下" in self.visible_text(modal))
+                self.assertEqual(ask.call_args.kwargs["draft_steps"], ("等 CI #等待", "写下触发条件"))
+                self.assertEqual(ask.call_args.kwargs["steps"], [("核对日志", True), ("等 CI #等待", False), ("查旧配置", False)])
+                self.assertEqual(ask.call_args.kwargs["todos"], ["交接结果"])
+                generate.assert_not_called()
+                self.widget(tk.Button, "当前分支", window=modal).invoke()
+                answer = next(entry for entry in self.visible_entries(modal) if entry.get() == "当前分支")
+                answer.insert("end", "的启动路径")
+                answer.focus_force()
+                answer.event_generate("<Control-Return>")
+                self.assertTrue(modal.winfo_exists())
+                generate.assert_not_called()
+                answer.event_generate("<Return>")
+                modal.update_idletasks()
+                self.assertIn("正在理步骤…", self.visible_text(modal))
+                self.wait_for(lambda: "重理" in self.visible_text(modal))
+                self.assertTrue({"先确认一下", "先复现再确认。", "延后", "砍掉"}.isdisjoint(self.visible_text(modal)))
+                kwargs = generate.call_args.kwargs
+                self.assertEqual(kwargs["kept_steps"], ("等 CI #等待", "写下触发条件"))
+                self.assertEqual(kwargs["discarded_steps"], ("查旧配置",))
+                self.assertEqual(kwargs["clarifications"], (("先查哪个分支？", "当前分支的启动路径"), ("对照什么？", "")))
+                entries = {entry.get(): entry for entry in self.visible_entries(modal)}
+                self.assertEqual(set(entries), {"等 CI #等待", "查旧配置", "写下触发条件", "用一条素材重跑", "", "补充一句纠偏…"})
+                entries["用一条素材重跑"].delete(0, "end")
+                entries["用一条素材重跑"].insert(0, "用 1080p 重跑")
+                feedback = entries["补充一句纠偏…"]
+                feedback.focus_force()
+                modal.update()
+                feedback.insert(0, "测启动路径")
+                feedback.event_generate("<Control-Return>")
+                self.assertTrue(modal.winfo_exists())
+                self.widget(tk.Button, "重理", window=modal).invoke()
+                modal.update_idletasks()
+                self.assertIn("正在重理…", self.visible_text(modal))
+                self.wait_for(lambda: any(entry.get() == "记录首帧延迟" for entry in self.visible_entries(modal)))
+                self.assertEqual(generate.call_args.kwargs["user_note"], "测启动路径")
+                self.assertEqual(generate.call_args.kwargs["clarifications"], kwargs["clarifications"])
+                self.widget(tk.Button, "保存步骤", window=modal).invoke()
+
+            self.run_dialog(self.widget(tk.Button, "理一下").invoke, edit)
+        focus = read_focus_state(self.journal).current
+        self.assertEqual([(step.text, step.done) for step in focus.steps], [
+            ("核对日志", True), ("等 CI", False), ("写下触发条件", False), ("用 1080p 重跑", False), ("记录首帧延迟", False),
+        ])
+        self.assertEqual(focus.necessity, "")
+
+    def test_focus_exploration_preview_can_save_or_convert_with_edited_budget(self):
         append_todo(self.journal, "看看 gpt pro 用不完", set_as_focus=True)
-        source = self.note.read_text(encoding="utf-8")
         self.open_panel()
-        self.widget(tk.Button, "理一下").invoke()
-        self.ui.close_panel()
-        self.run_action()
-        self.assertEqual(self.ui.root.winfo_children(), [])
-        self.assertEqual(self.note.read_text(encoding="utf-8"), source)
 
-        self.open_panel()
-        self.widget(tk.Button, "理一下").invoke()
+        def assist(modal):
+            self.widget(tk.Button, "帮我理", window=modal).invoke()
+            self.wait_for(lambda: "先确认一下" in self.visible_text(modal))
+            self.widget(tk.Button, "跳过直接生成", window=modal).invoke()
+            self.wait_for(lambda: "转为限时探索" in self.visible_text(modal))
+            text = self.visible_text(modal)
+            self.assertIn("延后", text)
+            self.assertNotIn("砍掉", text)
+            self.assertIn("▸ 分类 / 预计时间（探索 · 10m）", text)
+            self.assertIn("建议延后 · 限时探索 · 可以短试一次，给它留一个明确的结束时间。", text)
 
         def convert(modal):
+            assist(modal)
+            self.widget(tk.Button, "▸ 分类 / 预计时间", window=modal).invoke()
             budget = self.widget(tk.Spinbox, window=modal)
             budget.delete(0, "end")
             budget.insert(0, "15")
             self.widget(tk.Button, "转为限时探索", window=modal).invoke()
 
-        self.run_dialog(self.run_action, convert)
+        def save(modal):
+            self.widget(tk.Entry, window=modal).insert(0, "先定一个用途")
+            assist(modal)
+            self.widget(tk.Button, "保存步骤", window=modal).invoke()
+
+        with patch.object(self.app.llm, "analyze_focus", wraps=self.app.llm.analyze_focus) as generate:
+            self.run_dialog(self.widget(tk.Button, "理一下").invoke, save)
+            self.assertEqual(generate.call_args.kwargs["clarifications"], ())
+        focus = read_focus_state(self.journal).current
+        self.assertEqual((focus.quadrant, focus.budget_minutes, focus.next_step.text), ("", None, "先定一个用途"))
+        self.run_dialog(self.widget(tk.Button, "理一下").invoke, convert)
         self.assertIsNone(self.ui._panel_window)
         state = read_focus_state(self.journal)
         self.assertIsNone(state.current)
         task, = state.open_todos
         self.assertEqual((task.quadrant, task.budget_minutes), ("explore", 15))
+        self.assertEqual([step.text for step in task.steps], ["先定一个用途", "记一句有用的发现，时间到就收尾"])
+        self.assertEqual(task.necessity, "")
         checkpoint = self.ledger.checkpoint()
         self.assertEqual((checkpoint.explore_title, checkpoint.explore_budget_minutes), (task.title, 15))
+
+    def test_focus_discards_late_results_after_panel_close_or_focus_switch(self):
+        source = "## 今日待办\n- [ ] 🎯 修复回放\n- [ ] 其他待办\n"
+        self.note.write_text(source, encoding="utf-8")
+
+        def close_panel(modal):
+            self.widget(tk.Button, "帮我理", window=modal).invoke()
+            self.ui.close_panel()
+            ask.call_args.args[-1]((FocusQuestion("先查哪段？", ("启动时", "关掉时")),))
+            self.ui.root.update()
+
+        with patch.object(self.app, "_ask_focus_questions") as ask:
+            self.open_panel()
+            self.run_dialog(self.widget(tk.Button, "理一下").invoke, close_panel)
+        self.assertEqual(self.ui.root.winfo_children(), [])
+        self.assertEqual(self.note.read_text(encoding="utf-8"), source)
+
+        def switch(modal):
+            self.widget(tk.Button, "帮我理", window=modal).invoke()
+            self.wait_for(lambda: "先确认一下" in self.visible_text(modal))
+            self.widget(tk.Button, "收起", window=modal).invoke()
+            modal.update()
+            self.assertTrue({"先确认一下", "重理"}.isdisjoint(self.visible_text(modal)))
+            self.widget(tk.Button, "帮我理", window=modal).invoke()
+            self.wait_for(lambda: "先确认一下" in self.visible_text(modal))
+            self.widget(tk.Button, "生成步骤", window=modal).invoke()
+            other = read_focus_state(self.journal).open_todos[1]
+            self.assertEqual(set_focus(self.journal, other.line_index, expected=other), self.note)
+            generate.call_args.args[1](FocusAnalysis("do_now", "理由", ("过期步骤",)))
+            self.wait_for(lambda: not modal.winfo_exists())
+
+        with patch.object(self.app, "_analyze_focus") as generate:
+            window = self.open_panel()
+            self.run_dialog(self.widget(tk.Button, "理一下").invoke, switch)
+        self.assertIs(self.ui._panel_window, window)
+        self.widget(tk.Label, "焦点已变化")
+        self.assertEqual(self.note.read_text(encoding="utf-8"), source.replace("🎯 修复回放", "修复回放").replace(
+            "其他待办", "🎯 其他待办"
+        ))
+
+    def test_paste_steps_still_refines_and_appends(self):
+        self.note.write_text("## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 核对日志\n  - [ ] 保留旧子步\n", encoding="utf-8")
+        window = self.open_panel()
+
+        def paste(modal):
+            editor = self.widget(tk.Text, window=modal)
+            editor.delete("1.0", "end")
+            editor.insert("1.0", "- [ ] 跑一次回放\n2. 对照录屏")
+            self.widget(tk.Button, "整理步骤", window=modal).invoke()
+
+        def confirm(modal):
+            self.assertEqual(modal.title(), "整理出来的步骤")
+            first, second, feedback = self.visible_entries(modal)
+            self.assertEqual((first.get(), second.get()), ("跑一次回放", "对照录屏"))
+            second.focus_force()
+            second.event_generate("<Control-slash>")
+            first.delete(0, "end")
+            first.insert(0, "用 1080p 回放")
+            feedback.focus_force()
+            modal.update()
+            feedback.insert(0, "保留具体参数")
+            self.widget(tk.Button, "重理", window=modal).invoke()
+            modal.update_idletasks()
+            self.assertIn("正在重理…", self.visible_text(modal))
+            self.wait_for(lambda: "正在重理…" not in self.visible_text(modal))
+            self.assertEqual([entry.get() for entry in self.visible_entries(modal) if entry is not feedback], ["用 1080p 回放"])
+            self.widget(tk.Button, "写入笔记", window=modal).invoke()
+
+        self.run_dialog(self.widget(tk.Button, "贴步骤").invoke, paste)
+        self.run_dialog(self.run_action, confirm)
+        self.assertIs(self.ui._panel_window, window)
+        self.assertEqual(self.note.read_text(encoding="utf-8"),
+                         "## 今日待办\n- [ ] 🎯 修复回放\n  - [x] 核对日志\n  - [ ] 保留旧子步\n  - [ ] 用 1080p 回放\n")
 
     def test_quiz_result_marks_step_and_completes_focus_after_review(self):
         self.note.write_text("## 工作复盘\n\n## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 验证帧率\n", encoding="utf-8")

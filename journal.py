@@ -10,9 +10,9 @@ from threading import Lock
 from types import EllipsisType
 
 from config import JournalSettings
-from focus import BUDGET_TOKEN, QUADRANT_LABELS, Goal, parse_budget
+from focus import BUDGET_TOKEN, QUADRANT_LABELS, Goal, logical_day, parse_budget
 from ledger import amount_text
-from llm_client import Grade, Question, summarize_trace
+from llm_client import Grade, MotivationFollowup, Question, summarize_trace
 
 
 log = logging.getLogger(__name__)
@@ -487,6 +487,8 @@ def _edit_open_todo(settings: JournalSettings, when: datetime | None, expected: 
             current = state.current
             keep_focus = current is not None and not (clear and current == target)
             _mark_focus(lines, state.items, current.line_index if keep_focus else None)
+        if clear and not normalize_focus:
+            _mark_focus(lines, (target,), None)
         return "".join(lines) if edit(lines, target) else None
 
     return _write(path, update)
@@ -630,17 +632,21 @@ def append_focus_step(settings: JournalSettings, text: str, when: datetime | Non
     return _edit_open_todo(settings, when, expected, edit)
 
 
-def _append_new_focus_steps(lines: list[str], current: TodoItem, steps: list[str] | tuple[str, ...],
-                            indent: str, newline: str) -> None:
-    known = {" ".join(step.text.split()).casefold() for step in current.steps}
-    additions = []
+def _clean_focus_steps(steps: list[str] | tuple[str, ...], known: set[str]) -> list[str]:
+    cleaned = []
     for step in steps:
         clean, tagged = WAITING_TAG.subn("", " ".join(step.split()))
         key = clean.casefold()
         if clean and key not in known:
             known.add(key)
-            suffix = " #等待" if tagged else ""
-            additions.append(f"{indent}- [ ] {clean}{suffix}{newline}")
+            cleaned.append(f"{clean} #等待" if tagged else clean)
+    return cleaned
+
+
+def _append_new_focus_steps(lines: list[str], current: TodoItem, steps: list[str] | tuple[str, ...],
+                            indent: str, newline: str) -> None:
+    known = {" ".join(step.text.split()).casefold() for step in current.steps}
+    additions = [f"{indent}- [ ] {text}{newline}" for text in _clean_focus_steps(steps, known)]
     if additions:
         _insert_steps(lines, current.body_end, additions, newline)
 
@@ -654,6 +660,47 @@ def append_focus_steps(settings: JournalSettings, steps: list[str] | tuple[str, 
         return True
 
     return _edit_open_todo(settings, when, expected, edit, normalize_focus=False)
+
+
+def sync_focus_steps(settings: JournalSettings, steps: list[str] | tuple[str, ...], when: datetime | None = None, *,
+                     expected: TodoItem | None = None, quadrant: str | None = None,
+                     budget_minutes: int | None | EllipsisType = ..., clear_focus: bool = False) -> Path | None:
+    cleaned = _clean_focus_steps(steps, set())
+
+    def edit(lines: list[str], current: TodoItem) -> bool:
+        if ((quadrant is not None and quadrant != current.quadrant)
+                or (budget_minutes is not ... and budget_minutes != current.budget_minutes)):
+            _set_todo_meta(lines, current, quadrant=quadrant, budget_minutes=budget_minutes)
+
+        start = current.line_index
+        markdown, _, _ = _markdown_lines(lines[start:])
+        open_rows = []
+        for offset, line in markdown[1:]:
+            if line.strip() and (not line.startswith((" ", "\t")) or HEADING_RE.match(line)):
+                break
+            match = TODO_RE.match(line)
+            if match and match[1] and match[2] == " ":
+                open_rows.append((start + offset, match[1]))
+
+        for (index, indent), text in zip(open_rows, cleaned):
+            newline = lines[index][len(lines[index].rstrip("\r\n")):]
+            lines[index] = f"{indent}- [ ] {text}{newline}"
+        for index, _ in reversed(open_rows[len(cleaned):]):
+            del lines[index]
+
+        if len(cleaned) > len(open_rows):
+            if open_rows:
+                index, indent = open_rows[-1]
+                end = index + 1
+            if not open_rows:
+                index, end = start, current.body_end
+                fallback = NECESSITY_RE.match(lines[current.necessity_index])[1] if current.necessity_index is not None else "  "
+                indent = _step_indent(lines, current, fallback)
+            newline = _todo_newline(lines, index)
+            _insert_steps(lines, end, [f"{indent}- [ ] {text}{newline}" for text in cleaned[len(open_rows):]], newline)
+        return True
+
+    return _edit_open_todo(settings, when, expected, edit, clear=clear_focus, normalize_focus=False)
 
 
 def apply_focus_analysis(settings: JournalSettings, *, verdict_label: str, reason: str, steps: list[str] | tuple[str, ...],
@@ -715,6 +762,29 @@ def append_browse_note(settings: JournalSettings, *, action: str, trace: list[di
     if answer.strip():
         lines.extend(_format_answer_lines("答", answer))
     return _append(path, settings, now, "\n".join(lines))
+
+
+def append_motivation_moment(settings: JournalSettings, *, when: datetime, day_start_hour: int,
+                             away_range: str, away_minutes: float, moment: str,
+                             followup: MotivationFollowup | None = None,
+                             options_chosen: tuple[str, ...] = (), extra: str = "") -> Path | None:
+    day = logical_day(when.timestamp(), day_start_hour)
+    path = daily_note_path(settings, datetime.combine(day, when.time()))
+    if path is None:
+        return None
+    label = followup.label if followup is not None else "?"
+    lines = [f"- {when:%H:%M} `[{label}]` {' '.join(moment.split())}",
+             f"  - 离开：{away_range}（约 {away_minutes:.0f} 分钟）"]
+    if followup is not None:
+        options = " / ".join(followup.options)
+        lines.append(f"  - 追问：{followup.question}（选项：{options}）")
+        parts = list(options_chosen)
+        if extra.strip():
+            parts.append(f"补充：{' '.join(extra.split())}")
+        lines.append(f"  - 回答：{'；'.join(parts) or '（未回答）'}")
+    entry = "\n".join(lines)
+    return _write(path, lambda existing: _insert_under_section(existing, settings.motivation_heading, entry),
+                  create=True)
 
 
 def upsert_time_flow_summary(settings: JournalSettings, body_markdown: str, when: datetime | None = None) -> Path | None:

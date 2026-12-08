@@ -1,6 +1,7 @@
 import argparse
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from ctypes import WinDLL, get_last_error, wintypes
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -16,10 +17,11 @@ import re
 import signal
 import sqlite3
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic, time
 import tkinter as tk
-from typing import TypeVar
+from typing import TypedDict, TypeVar
 from urllib.parse import quote
 
 from aw_tracker import AWError, AWTracker, Context, Snapshot, Span
@@ -27,13 +29,14 @@ from config import DEFAULT_CONFIG, Settings, load_config
 from focus import (Block, Goal, GoalSpan, LongAwaySplit, build_block, find_long_away_split, logical_day, logical_day_start,
                    recall_penalty, split_by_day, subtract_intervals)
 from hotkey import HotkeyListener
-from journal import (FocusState, TodoItem, append_browse_note, append_exploration_note, append_pseudo_work_correction,
-                     append_todo, complete_todo, daily_note_path, read_daily_context_excerpt, read_focus_state,
-                     set_focus, toggle_focus_step, toggle_focus_step_waiting,
-                     update_todo_meta, upsert_time_flow_summary)
+from journal import (FocusState, TodoItem, append_browse_note, append_exploration_note, append_motivation_moment,
+                     append_pseudo_work_correction, append_todo, complete_todo, daily_note_path,
+                     read_daily_context_excerpt, read_focus_state, set_focus, toggle_focus_step,
+                     toggle_focus_step_waiting, update_todo_meta, upsert_time_flow_summary)
 from journal import append_entry as append_journal_entry
 from ledger import Checkpoint, Ledger, amount_text
-from llm_client import NOISE_TITLES, FocusAnalysis, FocusContext, Grade, LLMClient, LLMError, Question, summarize_trace
+from llm_client import (NOISE_TITLES, FocusAnalysis, FocusContext, FocusQuestion, Grade, LLMClient, LLMError,
+                        MotivationFollowup, Question, summarize_trace)
 from screen_capture import ScreenCapture, demo_frame, enable_dpi_awareness, native
 from ui_popup import (BROWSE_TITLE, FOCUS_WRITE_ERROR, TITLE, BrowseAction, BrowseStatus, ChoreAction, Desktop,
                       ExploreAction, FocusRefinement, LongAwayAction)
@@ -46,6 +49,18 @@ RECALL_TITLE = {"afk_return": "回到任务 · AFK 返回", "distraction": "回�
 RESULT = {"passed": "通过", "partial": "部分通过", "failed": "未通过", "skipped": "已跳过", "fallback": "保底",
           "explore": "限时探索", "pseudo_work": "待确认伪工作"}
 BudgetKey = tuple[date, str, int]
+
+
+class _FocusRequestContext(TypedDict):
+    title: str
+    steps: list[tuple[str, bool]]
+    todos: list[str]
+    local_time: str
+    trace: list[dict[str, str | float]] | None
+    current_window: dict[str, str] | None
+    daily_note: str
+    quadrant: str
+    budget_minutes: int | None
 
 
 @dataclass(frozen=True)
@@ -88,6 +103,13 @@ class BrowsePrompt:
     trace: list[dict[str, str | float]]
     context: str
     banner: str
+
+
+@dataclass(frozen=True)
+class MotivationReturn:
+    started_at: float
+    returned_at: float
+    queued_at: float
 
 
 def obsidian_open_uri(path: Path) -> str | None:
@@ -211,6 +233,10 @@ class App:
         self.followup_open = False
         self.long_away_open = False
         self.dismissed_long_away_key = ""
+        self.motivation_queue: deque[MotivationReturn] = deque()
+        self.motivation_after = 0.0
+        self.motivation_last_start: float | None = None
+        self.motivation_open = False
         self.leisure_session: LeisureSession | None = None
         self.recent_leisure: LeisureSession | None = None
         self.browse_prompt: BrowsePrompt | None = None
@@ -334,6 +360,8 @@ class App:
                     self._tracking_status(now=now)
             if (not paused or self._browse_allowed(now)) and not self.polling and monotonic() >= self.next_poll:
                 self._poll()
+            if not self.polling:
+                self._show_queued_motivation(now)
         self.timer = self.ui.root.after(125, self._tick)
 
     def _poll(self) -> None:
@@ -1105,7 +1133,130 @@ class App:
         if action == "review":
             self._start_block(split.block, "long_away", next_anchor=split.gap_end, away_minutes=away_minutes)
 
+    def _queue_motivation(self, snapshot: Snapshot) -> None:
+        journal = self.settings.journal
+        if (snapshot.motivation_gap is None or not self.monitoring or self._is_paused(snapshot.now)
+                or not self.settings.motivation.enabled or not journal.enabled or journal.directory is None):
+            return
+        start, returned = snapshot.motivation_gap
+        if (returned < self.motivation_after
+                or (self.motivation_last_start is not None and start <= self.motivation_last_start)):
+            return
+        self.motivation_last_start = start
+        self.motivation_queue.append(MotivationReturn(start, returned, snapshot.now))
+        log.info("检测到启动记录候选 | 离开 %.1f 分钟", (returned - start) / 60)
+
+    def _reserve_motivation_prompt(self, now: float, gap_start: float) -> bool:
+        day = logical_day(now, self.settings.triggers.day_start_hour).isoformat()
+        database = self.settings.database
+        path = database.with_name(f"{database.name}.motivation-count")
+        temporary = None
+        try:
+            count = 0
+            if path.exists():
+                saved_day, saved_count, last_gap_start = path.read_text(encoding="ascii").split()
+                if gap_start <= float(last_gap_start):
+                    log.info("已跳过启动记录 | 已显示过这段离开")
+                    return False
+                if saved_day == day:
+                    count = int(saved_count)
+            if count >= self.settings.motivation.max_prompts_per_day:
+                log.info("已跳过启动记录 | 达到逻辑日弹窗上限")
+                return False
+            with NamedTemporaryFile("w", encoding="ascii", dir=path.parent, delete=False) as file:
+                temporary = Path(file.name)
+                file.write(f"{day} {count + 1} {gap_start}\n")
+            temporary.replace(path)
+        except (OSError, ValueError) as exc:
+            log.warning("已跳过启动记录 | 无法更新弹窗次数 (%s)", type(exc).__name__)
+            return False
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+        return True
+
+    def _show_queued_motivation(self, now: float) -> None:
+        queue = self.motivation_queue
+        if not queue:
+            return
+        if self._is_paused(now):
+            queue.clear()
+            log.info("已跳过启动记录 | 计时已暂停")
+            return
+        timeout = self.settings.motivation.queue_timeout_minutes * 60
+        while queue and now - queue[0].queued_at > timeout:
+            queue.popleft()
+            log.info("已跳过启动记录 | 排队超时")
+        latest = self.latest
+        if (not queue or latest is None or not (latest.active or latest.motivation_gap is not None)
+                or self.motivation_open or self.quiz or self.manual or self.pending_wrap_up
+                or self.followup_open or self.long_away_open or self.chore_prompt is not None or self.explore_open
+                or self.browse_prompt is not None or self.browse_open or self.ui.modal or self.ui.has_popup()):
+            return
+        pending = queue.popleft()
+        if self._reserve_motivation_prompt(now, pending.started_at):
+            self._show_motivation(pending)
+
+    def _show_motivation(self, pending: MotivationReturn) -> None:
+        self.motivation_open = True
+        when = datetime.fromtimestamp(pending.returned_at)
+        away_range = f"{datetime.fromtimestamp(pending.started_at):%H:%M} – {when:%H:%M}"
+        away_minutes = (pending.returned_at - pending.started_at) / 60
+        moment = ""
+        finished = False
+
+        def finish(followup: MotivationFollowup | None = None, chosen: tuple[str, ...] = (),
+                   extra: str = "", *, llm_failed: bool = False) -> None:
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            self.motivation_open = False
+            self.ui.close_motivation_moment()
+            if not moment:
+                log.info("已跳过启动记录 | 用户未填写")
+                return
+            path = append_motivation_moment(
+                self.settings.journal, when=when, day_start_hour=self.settings.triggers.day_start_hour,
+                away_range=away_range, away_minutes=away_minutes, moment=moment,
+                followup=followup, options_chosen=chosen, extra=extra,
+            )
+            if path is None:
+                log.warning("启动记录写入失败 | 原话 %d 字", len(moment))
+                self.ui.notify("启动记录", "日记写入失败")
+                return
+            log.info("已写入启动记录 | 原话 %d 字", len(moment))
+            if llm_failed:
+                self.ui.notify("启动记录", "已记下（追问生成失败）")
+
+        def generated(followup: MotivationFollowup) -> None:
+            if not finished:
+                show_followup(followup, lambda chosen, extra: finish(followup, chosen, extra))
+
+        def failed(error: Exception) -> None:
+            if not finished:
+                log.info("启动记录追问生成失败 | %s，原话 %d 字", type(error).__name__, len(moment))
+                finish(llm_failed=True)
+
+        def submit(text: str) -> None:
+            nonlocal moment
+            moment = text
+            self._background(lambda: self.llm.generate_motivation_followup(
+                text, local_time=when.strftime("%Y-%m-%d %H:%M"), away_range=away_range, away_minutes=away_minutes,
+            ), generated, failed)
+
+        show_followup = self.ui.show_motivation_moment(
+            away_range=away_range, away_minutes=away_minutes, submit=submit, dismiss=finish,
+        )
+        log.info("已显示启动记录弹窗 | 离开 %.1f 分钟", away_minutes)
+
     def _observe(self, snapshot: Snapshot) -> None:
+        self._queue_motivation(snapshot)
+        self._observe_tracking(snapshot)
+        self._show_queued_motivation(snapshot.now)
+
+    def _observe_tracking(self, snapshot: Snapshot) -> None:
         self._expire_browse_day(snapshot.now)
         state = read_focus_state(self.settings.journal, datetime.fromtimestamp(snapshot.now))
         item = state.current
@@ -1325,6 +1476,7 @@ class App:
 
     def _toggle_panel(self) -> None:
         journal = self.settings.journal
+        focus_assistance = self.llm.offline or bool(self.settings.llm.api_key)
         self.ui.toggle_panel(
             ((self._settle_menu_text, self._settle_now),
              (self._browse_menu_text, self._show_browse_manager),
@@ -1336,9 +1488,12 @@ class App:
             browse_status=self._browse_status, manage_browse=self._show_browse_manager,
             end_browse_plan=self._end_browse_plan, restore_browse=lambda: self._set_browse_muted(time(), False),
             todo=self._record_todo if journal.enabled else None, activate=self.windows.activate,
-            focus_settings=journal if journal.enabled else None, analyze_focus=self._analyze_focus,
+            focus_settings=journal if journal.enabled else None,
+            analyze_focus=self._analyze_focus if focus_assistance else None,
+            ask_focus_questions=self._ask_focus_questions if focus_assistance else None,
             extract_focus_steps=self._extract_focus_steps, sync_focus=self._sync_gap_anchor,
             focus_minutes=self._focus_minutes, start_exploration=self._start_exploration,
+            allow_focus_exploration=lambda: self.monitoring and not (self.quiz or self.manual),
             exploration_status=self._exploration_status,
             finish_exploration=lambda: self._finish_exploration(self.checkpoint.explore_started_at),
         )
@@ -1398,11 +1553,7 @@ class App:
             self._sync_gap_anchor()
         return path is not None
 
-    def _analyze_focus(self, state: FocusState, complete: Callable[[FocusAnalysis | str], None],
-                       refinement: FocusRefinement | None = None) -> None:
-        focus = state.current
-        if focus is None:
-            return
+    def _focus_request_context(self, state: FocusState, focus: TodoItem) -> _FocusRequestContext:
         now = time()
         local_time = datetime.fromtimestamp(now)
         latest = self.latest
@@ -1419,20 +1570,42 @@ class App:
                     "快捷面板", "理一下这件事", "从文本整理步骤", "整理出来的步骤", TITLE
                 }:
                     current_window = {"app": current.app, "title": title}
-        others = [item.title for item in state.open_todos if item != focus]
-        journal = self.settings.journal
-        analyze = self.llm.analyze_focus
-        details = refinement or FocusRefinement("", (), ())
+        return {
+            "title": focus.title,
+            "steps": [(f"{step.text} #等待" if step.waiting else step.text, step.done) for step in focus.steps],
+            "todos": [item.title for item in state.open_todos if item != focus],
+            "local_time": f"{local_time:%H:%M}",
+            "trace": block.trace if block else None,
+            "current_window": current_window,
+            "daily_note": read_daily_context_excerpt(self.settings.journal, local_time),
+            "quadrant": focus.quadrant,
+            "budget_minutes": focus.budget_minutes,
+        }
+
+    def _ask_focus_questions(self, state: FocusState, draft_steps: tuple[str, ...],
+                             complete: Callable[[tuple[FocusQuestion, ...] | str], None]) -> None:
+        focus = state.current
+        if focus is None:
+            return
         self._background(
-            lambda: analyze(focus.title, [(step.text, step.done) for step in focus.steps], others,
-                            local_time=f"{local_time:%H:%M}", trace=block.trace if block else None,
-                            current_window=current_window, daily_note=read_daily_context_excerpt(journal, local_time),
-                            user_note=details.feedback, kept_steps=details.kept_steps,
-                            discarded_steps=details.discarded_steps,
-                            quadrant=focus.quadrant, budget_minutes=focus.budget_minutes),
+            lambda: self.llm.ask_focus_questions(**self._focus_request_context(state, focus), draft_steps=draft_steps),
+            complete,
+            lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没想出问题，请稍后再试。"),
+            dispatch=lambda callback: callback(),
+        )
+
+    def _analyze_focus(self, state: FocusState, complete: Callable[[FocusAnalysis | str], None],
+                       refinement: FocusRefinement) -> None:
+        focus = state.current
+        if focus is None:
+            return
+        self._background(
+            lambda: self.llm.analyze_focus(**self._focus_request_context(state, focus), user_note=refinement.feedback,
+                                           kept_steps=refinement.kept_steps, discarded_steps=refinement.discarded_steps,
+                                           clarifications=refinement.clarifications),
             complete,
             lambda error: complete(str(error) if isinstance(error, LLMError) else "暂时没理出来，请稍后再试。"),
-            dispatch=None if refinement is None else lambda callback: callback(),
+            dispatch=lambda callback: callback(),
         )
 
     def _extract_focus_steps(self, state: FocusState, source_text: str, complete: Callable[[tuple[str, ...] | str], None],
@@ -1602,6 +1775,7 @@ class App:
             else max(self.checkpoint.anchor, now)
         )
         self.ledger.clear_pause(self.checkpoint, new_anchor)
+        self.motivation_after = max(self.motivation_after, self.checkpoint.paused_until if automatic else now)
         self.checkpoint = replace(self.checkpoint, anchor=new_anchor, deduction=0, paused_until=0.0)
         self._sync_gap_anchor()
         self.latest = None

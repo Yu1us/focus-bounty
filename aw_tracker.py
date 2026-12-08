@@ -61,6 +61,7 @@ class Snapshot:
     leisure_events: list[Span] = field(default_factory=list)
     leisure_since: float | None = None
     afk_gaps: list[tuple[float, float]] = field(default_factory=list)
+    motivation_gap: tuple[float, float] | None = None
 
 
 BROWSER_TITLES = (
@@ -186,6 +187,16 @@ def merged_afk_gaps(afk: list[Event], min_duration: float) -> list[tuple[float, 
     return [(start, end) for start, end in merged if end - start >= min_duration]
 
 
+def _preceding_afk_start(events: list[Event], start: float) -> float:
+    for event in reversed(events):
+        if event.start >= start:
+            continue
+        if event.data.get("status") != "afk" or event.end < start - 6:
+            break
+        start = event.start
+    return start
+
+
 def distraction_start(spans: list[Span], since: float, *, web_only: bool = False) -> float:
     for span in reversed(spans):
         if (span.end <= since - 1.5 or span.context.kind != "distraction"
@@ -199,6 +210,7 @@ class AWTracker:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
+        self._last_motivation_interval: tuple[float, float] | None = None
 
     def _get(self, path: str):
         aw = self.settings.aw
@@ -215,10 +227,13 @@ class AWTracker:
         except (URLError, OSError, ValueError):
             raise AWError("ActivityWatch 无响应，正在等待重连") from None
 
-    def _events(self, bucket: str, start: float, end: float) -> list[Event]:
-        query = urlencode({"start": datetime.fromtimestamp(start, timezone.utc).isoformat(),
-                           "end": datetime.fromtimestamp(end, timezone.utc).isoformat()})
-        rows = self._get(f"buckets/{quote(bucket, safe='')}/events?{query}")
+    def _events(self, bucket: str, start: float | None, end: float, *, limit: int | None = None) -> list[Event]:
+        query = {"end": datetime.fromtimestamp(end, timezone.utc).isoformat()}
+        if start is not None:
+            query["start"] = datetime.fromtimestamp(start, timezone.utc).isoformat()
+        if limit is not None:
+            query["limit"] = str(limit)
+        rows = self._get(f"buckets/{quote(bucket, safe='')}/events?{urlencode(query)}")
         try:
             result = []
             for row in rows:
@@ -232,6 +247,32 @@ class AWTracker:
             return sorted(result, key=lambda event: event.start)
         except (ValueError, TypeError, KeyError, OverflowError):
             raise AWError("ActivityWatch 返回了无法解析的事件") from None
+
+    def _recent_motivation_gap(self, bucket: str, events: list[Event], now: float) -> tuple[float, float] | None:
+        motivation = self.settings.motivation
+        journal = self.settings.journal
+        returned = events[-1].start
+        if (not motivation.enabled or not journal.enabled or journal.directory is None
+                or not 0 <= now - returned <= self.settings.poll_seconds * 2 + 5):
+            return None
+
+        interval = self._last_motivation_interval
+        if interval is None or interval[1] != returned:
+            start = _preceding_afk_start(events, returned)
+            if start == events[0].start:
+                # ActivityWatch clips the first event at the query boundary. Read its predecessors without a start bound.
+                limit = 16
+                while True:
+                    try:
+                        previous = self._events(bucket, None, start, limit=limit)
+                    except AWError:
+                        return None
+                    boundary = start
+                    start = _preceding_afk_start(previous, boundary)
+                    if len(previous) < limit or start == boundary or start != previous[0].start:
+                        break
+            interval = self._last_motivation_interval = (start, returned)
+        return interval if returned - interval[0] >= motivation.min_away_minutes * 60 else None
 
     def poll(self, anchor: float, *, guard_only: bool = False) -> Snapshot:
         rules = self.settings.rules
@@ -269,16 +310,19 @@ class AWTracker:
              "url": span.context.url[:420], "seconds": round(span.end - span.start, 1)}
             for span in active_spans(spans, afk_spans, recent_start, "distraction")[-40:]
         ]
-        if not raw_windows or not raw_afk:
+        if not raw_afk:
             return Snapshot(now, work, None, False, False, bool(web), None,
                             distraction_trace=distraction_trace, leisure_events=leisure_events, afk_gaps=afk_gaps)
-        window, afk = raw_windows[-1], raw_afk[-1]
+        afk = raw_afk[-1]
         active = (afk.data.get("status") == "not-afk"
                   and now - afk.end <= self.settings.aw.afk_timeout_seconds + 5)
-        if now - window.end > 6:
-            return Snapshot(now, work, None, active, False, bool(web), None,
-                            distraction_trace=distraction_trace, leisure_events=leisure_events, afk_gaps=afk_gaps)
+        motivation_gap = self._recent_motivation_gap(afk_id, raw_afk, now) if active and not guard_only else None
+        if not raw_windows or now - raw_windows[-1].end > 6:
+            return Snapshot(now, work, None, active and bool(raw_windows), False, bool(web), None,
+                            distraction_trace=distraction_trace, leisure_events=leisure_events,
+                            afk_gaps=afk_gaps, motivation_gap=motivation_gap)
 
+        window = raw_windows[-1]
         browser = rules.browsers.get(basename(str(window.data.get("app", ""))).casefold(), "")
         recent_tabs = web.get(browser, [])
         latest_tab = recent_tabs[-1] if recent_tabs and now - recent_tabs[-1].end <= 95 else None
@@ -313,4 +357,4 @@ class AWTracker:
                 recall = ("afk_return", away.start)
         ready = not guard_only and active and now - afk.end <= 15 and current.kind == "work"
         return Snapshot(now, work, current, active, ready, bool(web), recall, distraction_trace,
-                        distraction_since, web_distraction, leisure_events, leisure_since, afk_gaps)
+                        distraction_since, web_distraction, leisure_events, leisure_since, afk_gaps, motivation_gap)

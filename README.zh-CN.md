@@ -200,6 +200,8 @@ notepad config.json
 
 每次你在验收或拉回弹窗提交有效作答后，程序会自动把时段、时长、软件、主题、问答、得分与入账积分追加到当日笔记的指定标题下方。
 
+启用并配置日记目录后，「启动记录」会在离开电脑返回时弹出，最多追问一次，然后写入 `journal.motivation_heading`（默认 `## 启动记录`）。在 `motivation` 中可设置 `enabled`、`min_away_minutes`、`max_prompts_per_day` 和 `queue_timeout_minutes`，默认分别为 `true`、`30`、`1` 和 `30`。
+
 ---
 
 ## 推荐搭配工具：Little Writer Desktop Companion Demo

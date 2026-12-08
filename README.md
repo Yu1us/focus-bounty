@@ -200,6 +200,8 @@ Enable automatic review logging in `config.json`:
 
 Whenever you submit a non-empty answer in a settlement or recall quiz, Focus Bounty appends a structured Markdown summary (time span, duration, apps, topics, Q&A, score, and bounty earned) right under `section_heading`.
 
+When the journal is enabled and its directory is configured, Start Log (启动记录) prompts you after an AFK return, asks one optional follow-up, and saves the entry under `journal.motivation_heading` (`## 启动记录`). Set `motivation.enabled`, `min_away_minutes`, `max_prompts_per_day`, and `queue_timeout_minutes` in the `motivation` section (defaults `true`, `30`, `1`, and `30`).
+
 ---
 
 ## Recommended Companion: Little Writer Desktop Companion Demo

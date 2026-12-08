@@ -113,6 +113,14 @@ class BrowseGuardSettings:
 
 
 @dataclass(frozen=True)
+class MotivationSettings:
+    enabled: bool = True
+    min_away_minutes: float = 30
+    max_prompts_per_day: int = 1
+    queue_timeout_minutes: float = 30
+
+
+@dataclass(frozen=True)
 class Scoring:
     pass_score: float
     partial_score: float
@@ -150,6 +158,7 @@ class JournalSettings:
     section_heading: str = "## 工作复盘"
     todo_heading: str = "## 今日待办"
     flow_heading: str = "## 时间流向"
+    motivation_heading: str = "## 启动记录"
 
 
 @dataclass(frozen=True)
@@ -178,6 +187,7 @@ class Settings:
     journal: JournalSettings = JournalSettings()
     browse_guard: BrowseGuardSettings = BrowseGuardSettings()
     panel: PanelSettings = PanelSettings()
+    motivation: MotivationSettings = MotivationSettings()
 
 
 def object_value(value: object, key: str) -> dict[str, object]:
@@ -254,6 +264,15 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
     durations = browse["continue_durations_minutes"]
     if not isinstance(durations, list) or not durations or not all(type(v) is int and v > 0 for v in durations):
         raise ValueError("browse_guard.continue_durations_minutes 必须是非空的正整数数组")
+    motivation_defaults = MotivationSettings()
+    motivation = {
+        "enabled": motivation_defaults.enabled,
+        "min_away_minutes": motivation_defaults.min_away_minutes,
+        "max_prompts_per_day": motivation_defaults.max_prompts_per_day,
+        "queue_timeout_minutes": motivation_defaults.queue_timeout_minutes,
+    } | object_value(data.get("motivation", {}), "motivation")
+    if not isinstance(motivation["enabled"], bool):
+        raise ValueError("motivation.enabled 必须是布尔值")
     privacy = object_value(data["privacy"], "privacy")
     browsers = object_value(privacy["browser_processes"], "browser_processes")
     title_rules = work["title_rules"]
@@ -363,7 +382,9 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         j_heading = string(raw_journal, "section_heading") if "section_heading" in raw_journal else "## 工作复盘"
         todo_heading = string(raw_journal, "todo_heading") if "todo_heading" in raw_journal else journal.todo_heading
         flow = string(raw_journal, "flow_heading") if "flow_heading" in raw_journal else journal.flow_heading
-        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading, todo_heading, flow)
+        motivation_heading = (string(raw_journal, "motivation_heading") if "motivation_heading" in raw_journal
+                              else journal.motivation_heading)
+        journal = JournalSettings(j_enabled, j_dir, j_fmt, j_heading, todo_heading, flow, motivation_heading)
     panel = object_value(data.get("panel", {}), "panel")
     hotkey = panel.get("hotkey", DEFAULT_PANEL_HOTKEY)
     if not isinstance(hotkey, str):
@@ -406,4 +427,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
                             number(browse, "min_leisure_minutes", 0, 240), tuple(durations),
                             number(browse, "auto_end_work_seconds", 0, float_info.max)),
         PanelSettings(hotkey.strip()),
+        MotivationSettings(motivation["enabled"], number(motivation, "min_away_minutes", 0.01, 1440),
+                           integer(motivation, "max_prompts_per_day", 1, 1440),
+                           number(motivation, "queue_timeout_minutes", 0.01, 1440)),
     )
