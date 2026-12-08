@@ -29,7 +29,7 @@ from screen_capture import native
 
 
 log = logging.getLogger(__name__)
-BrowseAction = Literal["continue", "finish", "mute", "dismiss"]
+BrowseAction = Literal["continue", "finish", "mute", "dismiss", "purpose", "purpose_continue"]
 LongAwayAction = Literal["review", "fallback", "dismiss"]
 ExploreAction = Literal["finish", "extend_5", "extend_10", "wrap_up", "dismiss"]
 ChoreAction = Literal["settle", "extend", "mute", "dismiss"]
@@ -2879,7 +2879,7 @@ class Desktop:
         window.destroy()
 
     def show_browse_manager(self, settings: BrowseGuardSettings, resume_time: str, read_status: Callable[[], BrowseStatus],
-                            save_plan: Callable[[int, str, bool], str | None], end_plan: Callable[[], str],
+                            save_plan: Callable[[int, str], str | None], end_plan: Callable[[], str],
                             set_muted: Callable[[bool], str], *, enqueue: Callable[[Callable[[], None]], None]) -> None:
         if self.modal or self._focus_browse_manager():
             return
@@ -2908,9 +2908,9 @@ class Desktop:
         plan.pack(fill="x", pady=(10, 0))
         tk.Label(plan, text="计划内刷网页", bg=PANEL_CARD, fg=PANEL_GREEN, font=bold).pack(anchor="w")
         picker, selected_minutes = _browse_duration_picker(plan, durations)
-        picker.pack(anchor="w", pady=(5, 8))
-        tk.Label(plan, text="收尾目标（选填，例如：看完这一集）", bg=PANEL_CARD, fg=PANEL_MUTED,
-                 font=PANEL_FONT).pack(anchor="w")
+        goal_label = tk.Label(plan, text="收尾目标（选填，例如：看完这一集）", bg=PANEL_CARD, fg=PANEL_MUTED,
+                              font=PANEL_FONT)
+        goal_label.pack(anchor="w")
         view = read_status()
         goal = tk.StringVar(master=window, value=" ".join(view.note.split()))
         entry = ttk.Entry(plan, textvariable=goal, font=PANEL_FONT)
@@ -2926,17 +2926,16 @@ class Desktop:
 
             enqueue(run)
 
-        def save(extend: bool = False) -> None:
-            minutes = durations[0] if extend else selected_minutes()
+        def save() -> None:
+            minutes = selected_minutes()
             note = " ".join(goal.get().split())
-            apply(lambda: save_plan(minutes, note, extend))
+            apply(lambda: save_plan(minutes, note))
 
         actions = tk.Frame(plan, bg=PANEL_CARD)
         actions.pack(fill="x", pady=(8, 0))
         start = _dialog_button(actions, "", save, primary=True)
-        extend = _dialog_button(actions, f"+{durations[0]}分", lambda: save(True))
         end = _dialog_button(actions, "提前结束", lambda: apply(end_plan))
-        for column, btn in enumerate((start, extend, end)):
+        for column, btn in enumerate((start, end)):
             btn.grid(row=0, column=column, padx=(0, 6))
 
         def toggle_mute() -> None:
@@ -2955,11 +2954,11 @@ class Desktop:
         close = _dialog_button(footer, "关闭", self.close_browse_manager)
         close.pack(side="right")
         entry.bind("<Return>", lambda _event: save())
-        for btn in (start, extend, end, mute_button, close):
+        for btn in (start, end, mute_button, close):
             btn.bind("<Return>", lambda _event, btn=btn: btn.invoke())
 
         threshold = settings.threshold_seconds / 60
-        normal = (f"正常提醒中（非工作或收工时连续刷网页满 {threshold:g} 分钟触发）"
+        normal = (f"最近 5 分钟累计刷非工作网页满 {threshold:g} 分钟，仍在浏览时提醒"
                   if settings.enabled else "配置中已关闭刷网页提醒")
 
         def refresh() -> None:
@@ -2967,13 +2966,14 @@ class Desktop:
             view = read_status()
             mute_status = f"今晚免打扰中（至 {view.muted_until} 自动恢复）" if view.muted_until else ""
             status.configure(text="\n".join(filter(None, (view.plan, mute_status))) or normal)
-            start.configure(text="更新计划" if view.plan else "开始计划内刷网页")
-            for btn in (extend, end):
-                if view.plan:
-                    btn.grid()
-                    continue
-                btn.grid_remove()
+            start.configure(text="保存收尾目标" if view.plan else "开始计划内刷网页")
             mute_button.configure(text="恢复刷网页提醒" if view.muted_until else "今晚免打扰")
+            if view.plan:
+                picker.pack_forget()
+                end.grid()
+                return
+            picker.pack(before=goal_label, anchor="w", pady=(5, 8))
+            end.grid_remove()
 
         def update_status() -> None:
             refresh()
@@ -2999,7 +2999,8 @@ class Desktop:
             self._browse_window.focus_force()
 
     def show_browse_guard(self, question: Question, background: str, todos: list[str], durations: tuple[int, ...],
-                          complete: Callable[[BrowseAction, int, str], None], *, return_to_work: bool = False) -> None:
+                          complete: Callable[[BrowseAction, int, str], None], *, return_to_work: bool = False,
+                          closeout: bool = False, purpose_note: str = "") -> None:
         self.close_panel()
         self.close_browse_guard()
         window = tk.Toplevel(self.root)
@@ -3023,7 +3024,8 @@ class Desktop:
                            font=small_font, wraplength=round(520 * scale), justify="left", anchor="w")
         context.pack(fill="x", pady=(3, 0))
 
-        default_hint = "点选一条或写一句收尾点 · Ctrl+Enter 计划内刷网页 · Esc 关闭"
+        default_hint = ("可写一句收尾备注 · Esc 关闭" if closeout
+                        else "点选一条或写一句收尾点 · Ctrl+Enter 计划内刷网页 · Esc 关闭")
         footer = tk.Frame(panel, bg=PANEL_BG)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
         tk.Frame(footer, bg=PANEL_BORDER, height=1).pack(fill="x", pady=(0, 10))
@@ -3033,11 +3035,16 @@ class Desktop:
         buttons = tk.Frame(footer, bg=PANEL_BG)
         buttons.pack(fill="x")
 
-        duration_track, selected_minutes = _browse_duration_picker(buttons, durations)
-        duration_track.pack(side="left", fill="y")
+        if not closeout:
+            duration_track, selected_minutes = _browse_duration_picker(buttons, durations)
+            duration_track.pack(side="left", fill="y")
 
         def finish(action: BrowseAction) -> str:
-            answer = editor.get("1.0", "end-1c").strip() if action != "dismiss" else ""
+            answer = "" if action in {"dismiss", "purpose_continue"} else editor.get("1.0", "end-1c").strip()
+            if action == "purpose" and not answer:
+                feedback.configure(text="请写一句实际在做的事，例如「跟帕梅拉做了 10 分钟 HIIT」。", fg=PANEL_ERROR)
+                editor.focus_set()
+                return "break"
             if action == "continue" and not answer:
                 feedback.configure(text="请先点选一条，或写下这段时间想在哪一步收尾。", fg=PANEL_ERROR)
                 editor.focus_set()
@@ -3045,13 +3052,19 @@ class Desktop:
             if len(answer) > 500:
                 feedback.configure(text="这条表达最多 500 字。", fg=PANEL_ERROR)
                 return "break"
-            minutes = selected_minutes()
+            minutes = selected_minutes() if action == "continue" and not closeout else 0
             self.close_browse_guard()
             complete(action, minutes, answer)
             return "break"
 
-        _dialog_button(buttons, "计划内刷网页", lambda: finish("continue"),
-                       primary=True, bold=True, padx=14, pady=5).pack(side="left", fill="y", padx=(8, 0))
+        _dialog_button(footer, "这是有目的的 · 记录我在做的事", lambda: finish("purpose"),
+                       padx=10, pady=5).pack(fill="x", pady=(6, 0))
+        if purpose_note:
+            _dialog_button(footer, f"还是刚才这件事：{_one_line(purpose_note, 30)}", lambda: finish("purpose_continue"),
+                           padx=10, pady=5).pack(fill="x", pady=(6, 0))
+        if not closeout:
+            _dialog_button(buttons, "计划内刷网页", lambda: finish("continue"),
+                           primary=True, bold=True, padx=14, pady=5).pack(side="left", fill="y", padx=(8, 0))
         _dialog_button(buttons, "今晚免打扰", lambda: finish("mute"),
                        subtle=True, padx=10, pady=5).pack(side="right", fill="y")
         finish_shell, _ = _framed_button(
@@ -3177,7 +3190,7 @@ class Desktop:
                 offset = index - int(has_focus)
                 chip_shell.grid(row=offset // 2 + int(has_focus), column=offset % 2, sticky="w", padx=(0, 8), pady=(0, 6))
 
-        tk.Label(content, text="收尾计划 / 备注", bg=PANEL_BG, fg=PANEL_MUTED, font=small_bold,
+        tk.Label(content, text="收尾计划 / 实际在做的事", bg=PANEL_BG, fg=PANEL_MUTED, font=small_bold,
                  anchor="w").pack(fill="x", pady=(8, 4))
         editor_shell, editor = _text_box(content, height=3, width=40, font=font)
         editor_shell.pack(fill="x", pady=(0, 2))
@@ -3218,8 +3231,9 @@ class Desktop:
 
         window.bind("<MouseWheel>", on_mousewheel)
         window.bind("<Escape>", lambda event: finish("dismiss"))
-        window.bind("<Control-Return>", lambda event: finish("continue"))
-        editor.bind("<Control-Return>", lambda event: finish("continue"))
+        if not closeout:
+            window.bind("<Control-Return>", lambda event: finish("continue"))
+            editor.bind("<Control-Return>", lambda event: finish("continue"))
         window.protocol("WM_DELETE_WINDOW", lambda: finish("dismiss"))
 
         screen_w = window.winfo_screenwidth()

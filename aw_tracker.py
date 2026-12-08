@@ -4,6 +4,7 @@ from bisect import bisect_right
 import json
 import math
 from ntpath import basename
+import re
 from time import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -37,6 +38,20 @@ class Context:
     page_title: str = ""
     url: str = ""
     capture_url: str = ""
+    local_page: str = ""
+
+    @property
+    def is_browsing(self) -> bool:
+        return bool(self.browser) and self.kind in {"browse", "distraction"}
+
+    @property
+    def page_key(self) -> tuple[str, str, str]:
+        title = re.sub(r"^(?:\(\d+\)\s*)+", "", self.page_title or self.title)
+        return self.browser, self.local_page or self.url, title
+
+    @property
+    def is_desktop_distraction(self) -> bool:
+        return self.kind == "distraction" and not self.browser
 
 
 @dataclass(frozen=True)
@@ -56,12 +71,11 @@ class Snapshot:
     has_web: bool
     recall: tuple[str, float] | None
     distraction_trace: list[dict[str, str | float]] = field(default_factory=list)
-    distraction_since: float | None = None
-    distraction_is_web: bool = False
     leisure_events: list[Span] = field(default_factory=list)
     leisure_since: float | None = None
     afk_gaps: list[tuple[float, float]] = field(default_factory=list)
     motivation_gap: tuple[float, float] | None = None
+    browse_spans: list[Span] = field(default_factory=list)
 
 
 BROWSER_TITLES = (
@@ -69,6 +83,7 @@ BROWSER_TITLES = (
     "Brave", "Opera", "Opera GX", "Vivaldi", "Zen", "Zen Browser", "Floorp",
 )
 AFK_GLITCH_SECONDS = 10
+BROWSE_WINDOW_SECONDS = 300
 
 
 def domain_matches(host: str, domain: str) -> bool:
@@ -124,7 +139,7 @@ def classify(data: dict[str, object], rules: Rules, tab: Event | None = None) ->
         return Context(app, title, "leisure", browser, page, safe_url)
     if name in rules.distraction_apps or any(domain_matches(host, domain) for domain in rules.distraction_domains):
         return Context(app, title, "distraction", browser, page, safe_url)
-    return unknown
+    return Context(app, title, "browse", browser, local_page=safe_url)
 
 
 def bounded(events: list[Event], start: float, end: float) -> list[Event]:
@@ -155,12 +170,12 @@ def contexts(windows: list[Event], web: dict[str, list[Event]], rules: Rules) ->
     return result
 
 
-def active_spans(spans: list[Span], afk: list[Event], anchor: float, kind: str) -> list[Span]:
+def active_spans(spans: list[Span], afk: list[Event], anchor: float, *kinds: str) -> list[Span]:
     result = []
     index = 0
     active = [event for event in afk if event.data.get("status") == "not-afk"]
     for span in spans:
-        if span.context.kind != kind or span.end <= anchor:
+        if span.context.kind not in kinds or span.end <= anchor:
             continue
         while index < len(active) and active[index].end <= span.start:
             index += 1
@@ -205,10 +220,9 @@ def _preceding_afk_start(events: list[Event], start: float, spans: list[Span] | 
     return gaps[-1][0] if gaps and start <= gaps[-1][1] + AFK_GLITCH_SECONDS else start
 
 
-def distraction_start(spans: list[Span], since: float, *, web_only: bool = False) -> float:
+def distraction_start(spans: list[Span], since: float) -> float:
     for span in reversed(spans):
-        if (span.end <= since - 1.5 or span.context.kind != "distraction"
-                or (web_only and not span.context.browser)):
+        if span.end <= since - 1.5 or not span.context.is_desktop_distraction:
             break
         since = min(since, span.start)
     return since
@@ -294,8 +308,7 @@ class AWTracker:
 
         now = time()
         triggers = self.settings.triggers
-        recent_start = now - max(300, self.settings.browse_guard.threshold_seconds + 30,
-                                 self.settings.poll_seconds * 3)
+        recent_start = now - max(BROWSE_WINDOW_SECONDS, self.settings.poll_seconds * 3)
         lookback = recent_start if guard_only else min(
             anchor, recent_start, now - triggers.away_seconds - 30, now - triggers.distraction_seconds - 30,
         )
@@ -316,6 +329,8 @@ class AWTracker:
         afk_gaps = [] if guard_only else merged_afk_gaps(afk_spans, gap_threshold, spans)
         work = [] if guard_only else active_spans(spans, afk_spans, anchor, "work")
         leisure_events = active_spans(spans, afk_spans, recent_start, "leisure")
+        browse_spans = [span for span in active_spans(spans, afk_spans, now - BROWSE_WINDOW_SECONDS,
+                                                      "browse", "distraction") if span.context.is_browsing]
         distraction_trace = [
             {"app": span.context.app, "title": (span.context.page_title or span.context.title)[:240],
              "url": span.context.url[:420], "seconds": round(span.end - span.start, 1)}
@@ -323,7 +338,8 @@ class AWTracker:
         ]
         if not raw_afk:
             return Snapshot(now, work, None, False, False, bool(web), None,
-                            distraction_trace=distraction_trace, leisure_events=leisure_events, afk_gaps=afk_gaps)
+                            distraction_trace=distraction_trace, leisure_events=leisure_events, afk_gaps=afk_gaps,
+                            browse_spans=browse_spans)
         afk = raw_afk[-1]
         active = (afk.data.get("status") == "not-afk"
                   and now - afk.end <= self.settings.aw.afk_timeout_seconds + 5)
@@ -331,7 +347,7 @@ class AWTracker:
         if not raw_windows or now - raw_windows[-1].end > 6:
             return Snapshot(now, work, None, active and bool(raw_windows), False, bool(web), None,
                             distraction_trace=distraction_trace, leisure_events=leisure_events,
-                            afk_gaps=afk_gaps, motivation_gap=motivation_gap)
+                            afk_gaps=afk_gaps, motivation_gap=motivation_gap, browse_spans=browse_spans)
 
         window = raw_windows[-1]
         browser = rules.browsers.get(basename(str(window.data.get("app", ""))).casefold(), "")
@@ -339,15 +355,11 @@ class AWTracker:
         latest_tab = recent_tabs[-1] if recent_tabs and now - recent_tabs[-1].end <= 95 else None
         current = classify(window.data, rules, latest_tab)
         since = max(window.start, latest_tab.start) if latest_tab else window.start
-        web_distraction = current.kind == "distraction" and bool(current.browser)
-        distraction_since = None
         leisure_since = None
         recall = None
-        if current.kind == "distraction" and active:
+        if not guard_only and current.is_desktop_distraction and active:
             recall_since = max(distraction_start(spans, since), afk.start)
-            distraction_since = (max(distraction_start(spans, since, web_only=True), afk.start)
-                                 if web_distraction else recall_since)
-            if not guard_only and now - recall_since >= triggers.distraction_seconds:
+            if now - recall_since >= triggers.distraction_seconds:
                 recall = ("distraction", recall_since)
         if current.kind == "leisure":
             leisure_since = since
@@ -367,5 +379,6 @@ class AWTracker:
                     and since <= away.start + 1.5):
                 recall = ("afk_return", away.start)
         ready = not guard_only and active and now - afk.end <= 15 and current.kind == "work"
-        return Snapshot(now, work, current, active, ready, bool(web), recall, distraction_trace,
-                        distraction_since, web_distraction, leisure_events, leisure_since, afk_gaps, motivation_gap)
+        return Snapshot(now, work, current, active, ready, bool(web), recall, distraction_trace=distraction_trace,
+                        leisure_events=leisure_events, leisure_since=leisure_since, afk_gaps=afk_gaps,
+                        motivation_gap=motivation_gap, browse_spans=browse_spans)

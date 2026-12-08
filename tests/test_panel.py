@@ -29,6 +29,7 @@ from llm_client import FocusAnalysis, FocusQuestion, Grade
 from main import App, Quiz, Recall
 from screen_capture import native
 from ui_popup import PANEL_CARD, PANEL_GREEN, PANEL_TINT
+from window_control import WindowRef
 
 
 EXAMPLE = ROOT / "config.example.json"
@@ -566,7 +567,7 @@ class PanelAppLogicTests(_AppTestCase):
         triggers = replace(self.app.settings.triggers, warmup_seconds=45, followup_seconds=15)
         self.app.settings = replace(self.app.settings, triggers=triggers)
         work = Context("Code.exe", "工作文件", "work")
-        page = Context("chrome.exe", "测试视频", "distraction", "chrome", "测试视频", "https://example.test/video")
+        launcher = Context("Steam.exe", "商城", "distraction")
         now = self.start
         spans = [Span(now - 600, now, work)]
         block = build_block(spans)
@@ -577,8 +578,7 @@ class PanelAppLogicTests(_AppTestCase):
         self.app._observe(first)
         self.assertEqual(followup.work_accum, 20)
         self.clock.return_value = now + 35
-        self.app._observe(replace(first, now=now + 35, current=page,
-                                  distraction_since=first.now, distraction_is_web=True))
+        self.app._observe(replace(first, now=now + 35, current=launcher))
         self.assertTrue(self.app.followup_open)
         self.assertGreater(self.ledger.checkpoint().deduction, 0)
         step, return_to_work = self.ui.followups[-1]
@@ -1200,12 +1200,19 @@ class PanelTests(_AppTestCase):
         self.assertIn("- 隐性伪工作 0.0 分钟", text)
 
     def test_browse_plan_updates_countdown_opens_manager_and_ends(self):
+        page = Context("chrome.exe", "本机网页", "browse", "chrome", local_page="http://localhost:8000/")
+        self.app.windows.current_foreground = lambda browser: WindowRef(2, 2, page.app, page.title, browser)
+        self.app._observe(Snapshot(self.now, [], page, True, False, True, None,
+                                   browse_spans=[Span(self.now - 180, self.now, page)]))
+        reminder = self.ui._browse_window
+        self.assertIsNotNone(reminder)
         self.app._show_browse_manager()
         manager = self.ui._browse_manager_window
         self.widget(ttk.Entry, window=manager).insert(0, "看完这一集")
         self.widget(tk.Button, "开始计划内刷网页", window=manager).invoke()
         self.run_action()
         self.assertFalse(manager.winfo_exists())
+        self.assertFalse(reminder.winfo_exists())
         self.assertEqual(self.ledger.checkpoint().intentional_until, self.now + 900)
         capsule = self.ui._gap_window
         heading = self.widget(tk.Label, "计划内刷网页 · 15:00", window=capsule)
@@ -1222,11 +1229,9 @@ class PanelTests(_AppTestCase):
         manager = self.ui._browse_manager_window
         self.assertIsNotNone(manager)
         self.assertEqual(self.widget(ttk.Entry, window=manager).get(), "看完这一集")
-        self.widget(tk.Button, "+15分", window=manager).invoke()
-        self.run_action()
-        self.assertEqual(self.ledger.checkpoint().intentional_until, self.now + 1800)
-
-        self.app._show_browse_manager()
+        self.assertFalse(any(isinstance(widget, tk.Button) and widget.cget("text") == "+15分"
+                             for widget in self.widgets(manager)))
+        self.assertEqual(self.ledger.checkpoint().intentional_until, self.now + 900)
         self.widget(tk.Button, "提前结束", window=self.ui._browse_manager_window).invoke()
         self.run_action()
         self.assertIsNone(self.ui._browse_manager_window)
@@ -1236,8 +1241,21 @@ class PanelTests(_AppTestCase):
 
     def test_browse_manager_mutes_and_restores_reminders(self):
         page = Context("chrome.exe", "测试视频", "distraction", "chrome", "测试视频", "https://example.test/video")
-        self.app.windows.current_foreground = lambda browser: None
-        self.app._observe(Snapshot(self.now, [], page, True, False, True, None, [], self.now - 200, True))
+        self.app.windows.current_foreground = lambda browser: WindowRef(
+            2, 2, page.app, self.app.latest.current.title, browser)
+        self.app._observe(Snapshot(self.now, [], page, True, False, True, None,
+                                   browse_spans=[Span(self.now - 200, self.now, page)]))
+        self.run_action()
+        reminder = self.ui._browse_window
+        self.widget(tk.Text, window=reminder).insert("1.0", "跟练")
+        self.widget(tk.Button, "这是有目的的", window=reminder).invoke()
+        self.run_action()
+        self.assertIsNotNone(self.app.purpose_activity)
+        self.clock.return_value += 180
+        now = self.clock.return_value
+        drift = replace(page, title="其他视频", page_title="其他视频", url="https://example.test/other")
+        self.app._observe(Snapshot(now, [], drift, True, False, True, None,
+                                   browse_spans=[Span(now - 180, now, drift)]))
         self.run_action()
         self.assertIsNotNone(self.ui._browse_window)
         boundary = self.app._next_day_boundary(self.now)
@@ -1248,7 +1266,59 @@ class PanelTests(_AppTestCase):
                 self.run_action()
                 self.assertIsNone(self.ui._browse_manager_window)
                 self.assertIsNone(self.ui._browse_window)
+                self.assertIsNone(self.app.purpose_activity)
                 self.assertEqual(self.ledger.checkpoint().browse_muted_until, muted_until)
+
+    def test_closeout_purpose_requires_a_note_and_can_continue_after_wrap_up(self):
+        self.app._enter_wrap_up(notify=False)
+        self.app._save_manual_browse_plan(15, "做完热身")
+        self.clock.return_value = self.app.checkpoint.intentional_until
+        now = self.clock.return_value
+        page = Context("chrome.exe", "跟练视频", "distraction", "chrome", "跟练视频", "https://example.test/workout")
+        self.app.windows.current_foreground = lambda browser: WindowRef(
+            2, 2, page.app, self.app.latest.current.title, browser)
+        self.app._observe(Snapshot(now, [], page, True, False, True, None, browse_spans=[Span(now - 180, now, page)]))
+        reminder = self.ui._browse_window
+        self.assertTrue(self.app.browse_prompt.closeout)
+        self.assertNotIn("计划内刷网页", self.visible_text(reminder))
+        declare = self.widget(tk.Button, "这是有目的的", window=reminder)
+        declare.invoke()
+        self.widget(tk.Label, "请写一句实际在做的事", window=reminder)
+        editor = self.widget(tk.Text, window=reminder)
+        editor.insert("1.0", "长" * 501)
+        declare.invoke()
+        self.widget(tk.Label, "最多 500 字", window=reminder)
+        self.assertIsNone(self.app.purpose_activity)
+        note = "跟帕梅拉做 HIIT，按视频提示放慢动作并做完整套拉伸，最后记录训练心率"
+        editor.delete("1.0", "end")
+        editor.insert("1.0", note)
+        declare.invoke()
+        self.run_action()
+        activity = self.app.purpose_activity
+        self.assertEqual(activity.pages, {page.page_key})
+        self.assertFalse(reminder.winfo_exists())
+        contents = self.note.read_text(encoding="utf-8")
+        self.assertIn(note, contents)
+        self.assertEqual(contents.count("有目的的生活活动"), 1)
+
+        self.clock.return_value += 180
+        now = self.clock.return_value
+        private = Context("chrome.exe", "SillyTavern", "browse", "chrome", local_page="http://127.0.0.1:8000/")
+        self.app._observe(Snapshot(now, [], private, True, False, True, None,
+                                   browse_spans=[Span(now - 180, now, private)]))
+        reminder = self.ui._browse_window
+        self.assertIn("今日收工", self.app.browse_prompt.context)
+        self.assertEqual(self.app.browse_prompt.trace, [])
+        self.widget(tk.Text, window=reminder).insert("1.0", "长" * 501)
+        keep = self.widget(tk.Button, "还是刚才这件事", window=reminder)
+        self.assertEqual(keep.cget("text"), f"还是刚才这件事：{note[:29]}…")
+        keep.invoke()
+        self.run_action()
+        self.assertIsNone(self.ui._browse_window)
+        self.assertEqual(activity.pages, {page.page_key, private.page_key})
+        self.assertEqual(self.note.read_text(encoding="utf-8"), contents)
+        self.assertEqual(self.ledger.db.execute("SELECT COUNT(*) FROM work").fetchone()[0], 0)
+        self.assertEqual((self.ledger.checkpoint().deduction, self.ledger.balance()), (0, 0))
 
     def test_gap_bar_snoozes_restores_and_updates_waiting_step(self):
         source = "## 今日待办\n- [ ] 🎯 修复回放\n  - [ ] 等构建 #等待\n"

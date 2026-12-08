@@ -34,8 +34,8 @@ Most productivity timers fail ADHD brains and chronic procrastinators in two pre
 
 - **AI Proof-of-Focus Quizzes**: Every 45 minutes of verified active work (or on manual settle), an LLM inspects your ActivityWatch timeline and up to 3 in-memory snapshots to ask **1 concise, substantive question** about what you were *actually* working on (e.g., a bug's root cause, a paper's method, or the next step in your code)—never trivial meta-questions like *"Which app was open?"*.
 - **Graded Bounty Settlement**: Pass (≥80) earns **100%** credit; partial (≥50) earns **60%**; fail earns **25%**; skipping earns **10%**. Verified focus converts directly into reward points in your local SQLite ledger.
-- **Distraction & AFK Recall Pull-Back**: Go AFK for 4+ minutes or drift into a distraction app/site for 90+ seconds, and Focus Bounty triggers a quick recall check-in (*"Where did you leave off, or what is your first step back?"*). Passing keeps your progress; failing or skipping deducts 5 minutes from the unsettled block.
-  Continued distraction after the quiz appears counts toward `triggers.distraction_ignore_seconds` (90 seconds by default). At that threshold, the app treats the quiz as skipped and starts a lighter follow-up. Set it to `0` to disable automatic skipping.
+- **Desktop Distraction & AFK Recall**: Returning after 4+ minutes away or spending 90+ seconds in a configured desktop distraction app such as Steam can trigger a recall check-in. Passing keeps your progress. Failing or skipping deducts 5 minutes by default. Continued active use of a desktop distraction app counts toward `triggers.distraction_ignore_seconds` (90 seconds by default). Set it to `0` to disable automatic skipping.
+- **All-day Browsing Reminders**: Get a reminder while browsing after accumulating 3 active minutes on non-work pages over the last 5 minutes, across sites and after ending work for the day. Privacy exclusions, incognito tabs, work pages and timeboxed exploration are excluded. Time in other apps or away from the computer adds zero seconds. Ordinary local pages count toward the timer, with their titles and URLs kept out of reminder content. Each planned break has a shared deadline of up to 15 minutes. If you are still browsing when it ends, the reminder asks you to wrap up.
 - **Full Dopamine Economy**: Redeem earned points guilt-free for breaks, coffee, snacks, or games (`--redeem`), award yourself manual habit bonuses for workouts or offline discipline (`--bonus`), and even log off-PC doomscrolling as overdraft debt (`--deduct`) to earn back through real focus.
 - **Automatic Daily Review Notes**: Optionally append every verified focus Q&A straight into your **Obsidian** or plain **Markdown** daily notes under a custom heading (e.g., `## 工作复盘`).
 
@@ -49,7 +49,8 @@ flowchart LR
     Filter -->|"Whitelisted Active Window\n(Every 8 min)"| Capture["In-Memory Ring Buffer\n(Max 4 JPEG Frames, RAM Only)"]
     Filter -->|"45 min Block\nor Manual Settle"| Quiz["Multimodal LLM\n(OpenAI / Anthropic / Local)"]
     Capture -->|"Up to 3 Frames\n(Wiped Immediately)"| Quiz
-    Filter -->|"AFK >= 4 min or\nDistraction >= 90s"| Recall["Recall Check-In Popup\n(Pass or -5 min Penalty)"]
+    Filter -->|"AFK >= 4 min or\nDesktop distraction >= 90s"| Recall["Recall Check-In Popup\n(Pass or -5 min Penalty)"]
+    Filter -->|"Active non-work browsing >= 3 min in 5 min"| Browse["Browsing Reminder"]
     Quiz -->|"Score: 100% / 60% / 25% / 10%"| Ledger["Local SQLite Bounty Ledger\n(Points, Bonuses, Redemptions, Debt)"]
     Quiz -.->|"Optional"| Journal["Obsidian / Markdown\nDaily Review Note"]
     Ledger --> Reward["Guilt-Free Rewards\n(Tray Presets & CLI)"]

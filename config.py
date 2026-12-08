@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config.json"
 DEFAULT_PANEL_HOTKEY = "Ctrl+Alt+W"
+BROWSE_MAX_PLAN_MINUTES = 15
 HOTKEY_MODIFIERS = {"alt": 0x0001, "ctrl": 0x0002, "control": 0x0002, "shift": 0x0004, "win": 0x0008}
 HOTKEY_KEYS = {
     "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B,
@@ -109,7 +110,7 @@ class BrowseGuardSettings:
     cooldown_minutes: float = 15
     post_leisure_window_minutes: float = 90
     min_leisure_minutes: float = 5
-    continue_durations_minutes: tuple[int, ...] = (15, 30, 45)
+    continue_durations_minutes: tuple[int, ...] = (BROWSE_MAX_PLAN_MINUTES,)
     auto_end_work_seconds: float = 120
 
 
@@ -273,6 +274,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
     durations = browse["continue_durations_minutes"]
     if not isinstance(durations, list) or not durations or not all(type(v) is int and v > 0 for v in durations):
         raise ValueError("browse_guard.continue_durations_minutes 必须是非空的正整数数组")
+    durations = tuple(dict.fromkeys(min(minutes, BROWSE_MAX_PLAN_MINUTES) for minutes in durations))
     motivation_defaults = MotivationSettings()
     motivation = {
         "enabled": motivation_defaults.enabled,
@@ -453,7 +455,7 @@ def load_config(path: Path = DEFAULT_CONFIG) -> Settings:
         BrowseGuardSettings(browse["enabled"], number(browse, "threshold_seconds", 15, 7200),
                             number(browse, "cooldown_minutes", 0, 1440),
                             number(browse, "post_leisure_window_minutes", 0, 720),
-                            number(browse, "min_leisure_minutes", 0, 240), tuple(durations),
+                            number(browse, "min_leisure_minutes", 0, 240), durations,
                             number(browse, "auto_end_work_seconds", 0, float_info.max)),
         PanelSettings(hotkey.strip()),
         MotivationSettings(motivation["enabled"], number(motivation, "min_away_minutes", 0.01, 1440),

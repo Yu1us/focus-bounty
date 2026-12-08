@@ -25,14 +25,22 @@ NOW = datetime(2026, 12, 6, 22, 0).timestamp()
 PAGE = Context("chrome.exe", "手柄体验测评 - Google Chrome", "distraction", "chrome", "手柄体验测评",
                "https://www.bilibili.com/video/demo")
 TRACE = [{"app": PAGE.app, "title": PAGE.page_title, "url": PAGE.url, "seconds": 210.0}]
+HIIT = replace(PAGE, title="帕梅拉 HIIT - Google Chrome", page_title="帕梅拉 HIIT", url="https://www.bilibili.com/video/hiit")
+STRETCH = replace(PAGE, title="帕梅拉全身拉伸 - Google Chrome", page_title="帕梅拉全身拉伸",
+                  url="https://www.bilibili.com/video/stretch")
+PURPOSE_NOTE = "跟帕梅拉做 HIIT"
 WORK = Context("Code.exe", "focus.py", "work")
 GAME = Context("VALORANT.exe", "VALORANT", "leisure")
 TODO = "寄出快递"
 
 
-def web_snapshot(now: float, *, stayed: float = 210, work: list[Span] | None = None) -> Snapshot:
-    return Snapshot(now, work or [], PAGE, True, False, True, ("distraction", now - stayed),
-                    TRACE, now - stayed, True)
+def web_snapshot(now: float, *, page: Context = PAGE, stayed: float = 210, work: list[Span] | None = None) -> Snapshot:
+    trace = [{"app": page.app, "title": page.page_title, "url": page.url, "seconds": stayed}] if page.url else []
+    return Snapshot(now, work or [], page, True, False, True, None, trace, browse_spans=[Span(now - stayed, now, page)])
+
+
+def model_response(content: str) -> BytesIO:
+    return BytesIO(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
 
 
 class ConfigTests(unittest.TestCase):
@@ -50,7 +58,7 @@ class ConfigTests(unittest.TestCase):
         self.data["llm"].pop("fast_model")
         self.data.pop("journal")
         legacy = self.load()
-        self.assertEqual(legacy.browse_guard, BrowseGuardSettings(True, 180, 15, 90, 5, (15, 30, 45)))
+        self.assertEqual(legacy.browse_guard, BrowseGuardSettings(True, 180, 15, 90, 5, (15,)))
         self.assertEqual(legacy.rules.leisure_apps, frozenset())
         self.assertEqual(legacy.llm.fast_model, "")
         self.assertEqual(legacy.journal.todo_heading, "## 今日待办")
@@ -60,7 +68,7 @@ class ConfigTests(unittest.TestCase):
                                          post_leisure_window_minutes=720, min_leisure_minutes=240,
                                          continue_durations_minutes=[1, 20])
         settings = self.load()
-        self.assertEqual(settings.browse_guard, BrowseGuardSettings(False, 15, 0, 720, 240, (1, 20)))
+        self.assertEqual(settings.browse_guard, BrowseGuardSettings(False, 15, 0, 720, 240, (1, 15)))
         self.assertEqual(settings.browse_guard.auto_end_work_seconds, 120)
         self.assertEqual(settings.rules.leisure_apps, {"valorant.exe"})
         self.assertEqual(settings.journal.todo_heading, "### 任务")
@@ -129,6 +137,35 @@ class TrackerTests(unittest.TestCase):
         entertainment = replace(tab, data=tab.data | {"title": PAGE.page_title})
         self.assertEqual(classify(browser | {"title": PAGE.title}, matches, entertainment).kind, "leisure")
 
+        local = replace(tab, data=tab.data | {"url": "http://localhost:8000/?chat=private", "title": "酒馆"})
+        local_window = browser | {"title": "酒馆"}
+        ordinary = classify(local_window, rules, local)
+        self.assertTrue(ordinary.is_browsing)
+        self.assertEqual((ordinary.page_title, ordinary.url, ordinary.capture_url), ("", "", ""))
+        self.assertEqual(ordinary.local_page, "http://localhost:8000/")
+        unread = "(12) 酒馆"
+        same_page = classify(local_window | {"title": unread}, rules, replace(local, data=local.data | {"title": unread}))
+        self.assertEqual(same_page.page_key, ordinary.page_key)
+        for ignored in (replace(local, data=local.data | {"incognito": True}),
+                        replace(local, data=local.data | {"url": "chrome://settings"})):
+            self.assertFalse(classify(local_window, rules, ignored).is_browsing)
+        self.assertFalse(classify(browser, rules, local).is_browsing)
+
+    def test_page_key_ignores_unread_counts_and_distinguishes_youtube_videos(self):
+        rules = load_config(EXAMPLE).rules
+        rules = replace(rules, distraction_domains=rules.distraction_domains | {"youtube.com"})
+
+        def watch(title, video):
+            tab = Event(NOW - 10, NOW, {"url": f"https://www.youtube.com/watch?v={video}", "title": title, "incognito": False})
+            return classify({"app": PAGE.app, "title": f"{title} - Google Chrome"}, rules, tab)
+
+        first = watch("(1) 跟练第一节 - YouTube", "first")
+        same = watch("(12) 跟练第一节 - YouTube", "first")
+        other = watch("跟练第二节 - YouTube", "second")
+        self.assertEqual(first.url, other.url)
+        self.assertEqual(first.page_key, same.page_key)
+        self.assertNotEqual(first.page_key, other.page_key)
+
     def test_poll_separates_web_stay_and_sanitizes_trace(self):
         settings = load_config(EXAMPLE)
         settings = replace(settings, rules=replace(settings.rules, excluded_domains={"private.example"}))
@@ -153,17 +190,16 @@ class TrackerTests(unittest.TestCase):
             tracker.buckets["aw-watcher-window_test"] = [*window[:-2], Event(NOW - 280, NOW, window[-2].data)]
             desktop = tracker.poll(NOW - 500)
         self.assertEqual(normal.current, PAGE)
-        self.assertTrue(normal.distraction_is_web)
-        self.assertEqual(normal.distraction_since, NOW - 150)
-        self.assertEqual(normal.recall, ("distraction", NOW - 280))
+        self.assertEqual(normal.browse_spans, [Span(NOW - 150, NOW, PAGE)])
+        self.assertIsNone(normal.recall)
         self.assertEqual(normal.distraction_trace[-1], TRACE[0] | {"seconds": 150.0})
         self.assertEqual([row["title"] for row in normal.distraction_trace], ["商城", PAGE.page_title])
         self.assertEqual(normal.leisure_events, [Span(NOW - 300, NOW - 280, GAME)])
         self.assertEqual(len(normal.work), 1)
         self.assertFalse(guard.work or guard.capture_ready or guard.recall)
-        self.assertEqual(guard.distraction_since, normal.distraction_since)
-        self.assertFalse(desktop.distraction_is_web)
-        self.assertEqual(desktop.distraction_since, NOW - 280)
+        self.assertEqual(guard.browse_spans, normal.browse_spans)
+        self.assertFalse(desktop.browse_spans)
+        self.assertEqual(desktop.recall, ("distraction", NOW - 280))
 
 
 class JournalTests(unittest.TestCase):
@@ -237,6 +273,18 @@ class ModelTests(unittest.TestCase):
         self.assertLessEqual(len(offline["question"]), 50)
         self.assertTrue(all(len(line) <= 28 for line in offline["suggestions"]))
 
+    def test_purpose_decision_requires_one_json_boolean(self):
+        client = LLMClient(self.settings)
+        for reply, expected in (
+            (' {"same_activity": true} ', True), ('{"same_activity":false}', False),
+            ('{"same_activity":"true"}', False), ('{"same_activity":1}', False),
+            ('{"same_activity":false,"same_activity":true}', False),
+            ('[{"same_activity":true}]', False), ('{"unsure":true,"same_activity":true}', False),
+            ('{"same_activity":true}\n{"same_activity":false}', False), ("无有效结果", False),
+        ):
+            with self.subTest(reply=reply), patch("llm_client.urlopen", return_value=model_response(reply)):
+                self.assertIs(client.continues_purpose(PURPOSE_NOTE, TRACE[0]), expected)
+
 
 class LedgerTests(unittest.TestCase):
     def test_migrates_legacy_tracking_and_persists_new_state(self):
@@ -280,8 +328,9 @@ class DesktopStub:
     def notify(self, title, message):
         self.notices.append((title, message))
 
-    def show_browse_guard(self, question, background, todos, durations, complete, *, return_to_work):
-        self.cards.append((question, background, todos, durations, complete, return_to_work))
+    def show_browse_guard(self, question, background, todos, durations, complete, *, return_to_work, closeout=False,
+                          purpose_note=""):
+        self.cards.append((question, background, todos, durations, complete, return_to_work, closeout, purpose_note))
 
     def close_browse_guard(self):
         pass
@@ -322,7 +371,8 @@ class AppTests(unittest.TestCase):
         self.ledger.db.commit()
         self.app = main.App(settings, self.ledger, monitoring=True, offline=True)
         self.app._background = lambda task, complete, failure: complete(task())
-        self.app.windows.current_foreground = lambda browser: None
+        self.app.windows.current_foreground = lambda browser: WindowRef(
+            2, 2, self.app.latest.current.app, self.app.latest.current.title, browser)
 
     def choose(self, action, answer="", minutes=15):
         self.app.ui.cards[-1][4](action, minutes, answer)
@@ -333,24 +383,262 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.ledger.checkpoint().deduction, 0)
         self.assertEqual(self.ledger.balance(), 0)
 
+    def start_purpose(self):
+        self.app._observe(web_snapshot(self.now, page=HIIT))
+        self.choose("purpose", PURPOSE_NOTE)
+        activity = self.app.purpose_activity
+        self.assertIsNotNone(activity)
+        return activity
+
+    def browse_journal(self):
+        return daily_note_path(self.app.settings.journal, datetime.fromtimestamp(self.now)).read_text(encoding="utf-8")
+
+    def test_purpose_keeps_the_foreground_page_exempt_through_long_afk(self):
+        activity = self.start_purpose()
+        start = self.now
+        self.assertEqual((activity.note, activity.pages, activity.started_at, activity.last_seen_at),
+                         (PURPOSE_NOTE, {HIIT.page_key}, start, start))
+        tracker = ReplayTracker(self.app.settings, [], [])
+        for minutes in (10, 20, 30, 40, 50):
+            self.now = start + minutes * 60
+            tracker.buckets["aw-watcher-window_test"] = [Event(start, self.now, {"app": HIIT.app, "title": HIIT.title})]
+            tracker.buckets["aw-watcher-web-chrome_test"] = [Event(start, self.now, {
+                "url": HIIT.url, "title": HIIT.page_title, "incognito": False,
+            })]
+            tracker.buckets["aw-watcher-afk_test"] = [Event(start, self.now, {"status": "afk"})]
+            with patch("aw_tracker.time", return_value=self.now):
+                snapshot = tracker.poll(self.app.checkpoint.anchor)
+            self.assertFalse(snapshot.active)
+            self.app._observe(snapshot)
+            self.assertEqual(activity.last_seen_at, self.now)
+        settings = self.app.settings
+        self.app.settings = replace(settings, triggers=replace(settings.triggers, focus_seconds=300))
+        self.app._observe(web_snapshot(self.now, page=HIIT, work=[Span(start - 600, start - 210, WORK)]))
+        self.assertIs(self.app.purpose_activity, activity)
+        self.assertEqual(len(self.app.ui.cards), 1)
+        self.assertEqual(self.app.browse_cooldown_until, 0)
+        self.assertEqual(self.browse_journal().count("有目的的生活活动"), 1)
+        self.assertIn(PURPOSE_NOTE, self.browse_journal())
+        self.assert_uncharged()
+
+    def test_purpose_survives_brief_chat_and_expires_after_twenty_minutes_away(self):
+        activity = self.start_purpose()
+        chat = Context("WeChat.exe", "微信", "neutral")
+        self.now += 19 * 60
+        self.app._observe(Snapshot(self.now, [], chat, True, False, True, None))
+        self.assertIs(self.app.purpose_activity, activity)
+        self.assertEqual(activity.last_seen_at, NOW)
+        self.app._observe(web_snapshot(self.now, page=HIIT))
+        self.assertEqual(activity.last_seen_at, self.now)
+        self.assertEqual(len(self.app.ui.cards), 1)
+        self.now += 20 * 60
+        locked = Snapshot(self.now, [], None, False, False, True, None)
+        self.app._observe(locked)
+        self.assertIs(self.app.purpose_activity, activity)
+        self.now += 1
+        self.app._observe(replace(locked, now=self.now))
+        self.assertIsNone(self.app.purpose_activity)
+        self.app._observe(web_snapshot(self.now, page=HIIT))
+        self.assertEqual(len(self.app.ui.cards), 2)
+        self.assertEqual(self.app.ui.cards[-1][-1], "")
+
+    def test_related_new_page_joins_only_at_threshold_without_another_note(self):
+        activity = self.start_purpose()
+        initial = self.browse_journal()
+        self.app.llm = LLMClient(replace(self.app.settings.llm, api_key="unit-test-key", fast_model="fast-id"))
+        self.now += 180
+        pending = web_snapshot(self.now, page=STRETCH, stayed=179)
+
+        def approve(request, *, timeout):
+            body = json.loads(request.data)
+            self.assertEqual(body["model"], "fast-id")
+            self.assertLessEqual(timeout, 10)
+            self.assertIn("首页、推荐流、搞笑、吃播", body["messages"][0]["content"])
+            self.assertEqual(json.loads(body["messages"][-1]["content"]), {
+                "活动声明": PURPOSE_NOTE, "当前网页": {"title": STRETCH.page_title, "url": STRETCH.url},
+            })
+            return model_response('{"same_activity":true}')
+
+        with patch("llm_client.urlopen", side_effect=approve) as request:
+            self.app._observe(replace(pending, browse_spans=[Span(self.now - 300, self.now - 180, PAGE),
+                                                             Span(self.now - 180, self.now - 179, HIIT),
+                                                             *pending.browse_spans]))
+            request.assert_not_called()
+            self.app._observe(web_snapshot(self.now, page=STRETCH, stayed=180))
+            request.assert_called_once()
+        self.assertEqual(activity.pages, {HIIT.page_key, STRETCH.page_key})
+        self.assertEqual(activity.last_seen_at, self.now)
+        self.assertIsNone(self.app.browse_prompt)
+        self.assertEqual(len(self.app.ui.cards), 1)
+        self.assertEqual(self.app.browse_cooldown_until, 0)
+        self.assertEqual(self.browse_journal(), initial)
+        self.assert_uncharged()
+
+    def test_wrong_topic_failed_offline_and_private_pages_offer_manual_continuation(self):
+        activity = self.start_purpose()
+        initial = self.browse_journal()
+        self.app.llm.settings = replace(self.app.settings.llm, api_key="unit-test-key")
+        private_window = {"app": PAGE.app, "title": "SillyTavern"}
+        private_tab = Event(NOW, NOW + 1, {"title": "SillyTavern", "url": "http://127.0.0.1:8000/?chat=secret",
+                                          "incognito": False})
+        private = classify(private_window, self.app.settings.rules, private_tab)
+        for mode, calls in (("unrelated", 2), ("timeout", 2), ("offline", 0), ("private", 0)):
+            with self.subTest(mode=mode):
+                self.app.llm.offline = mode == "offline"
+                page = private if mode == "private" else replace(PAGE, url=f"https://www.bilibili.com/video/{mode}")
+                self.now += 180
+
+                def respond(request, *, timeout):
+                    if mode == "timeout":
+                        raise TimeoutError
+                    request_data = json.loads(json.loads(request.data)["messages"][-1]["content"])
+                    if "活动声明" in request_data:
+                        return model_response('{"same_activity":false}')
+                    return model_response('{"question":"测评看到哪段收尾？","suggestions":["看完这一段","现在收尾"]}')
+
+                with patch("llm_client.urlopen", side_effect=respond) as request:
+                    snapshot = web_snapshot(self.now, page=page, stayed=180)
+                    self.app._observe(replace(snapshot, distraction_trace=TRACE + snapshot.distraction_trace))
+                    self.assertEqual(request.call_count, calls)
+                if mode == "private":
+                    self.assertEqual(self.app.browse_prompt.trace, [])
+                    self.assertNotIn(private.title, self.app.ui.cards[-1][0]["question"])
+                self.assertEqual(self.app.ui.cards[-1][-1], PURPOSE_NOTE)
+                self.assertNotIn(page.page_key, activity.pages)
+                self.choose("purpose_continue")
+                self.assertIn(page.page_key, activity.pages)
+                self.assertEqual(activity.last_seen_at, self.now)
+                self.assertIsNone(self.app.browse_prompt)
+                self.assertEqual(self.app.browse_cooldown_until, 0)
+                self.assertEqual(self.browse_journal(), initial)
+        self.assert_uncharged()
+
+    def test_late_purpose_approval_requires_the_same_pending_page_and_live_activity(self):
+        activity = self.start_purpose()
+        jobs = []
+        self.app._background = lambda task, complete, failure: jobs.append((task, complete))
+        self.app.llm = LLMClient(replace(self.app.settings.llm, api_key="unit-test-key"))
+        self.now += 180
+        self.app._observe(web_snapshot(self.now, page=STRETCH))
+        task, complete = jobs.pop()
+        self.app._observe(Snapshot(self.now, [], WORK, True, False, True, None))
+        with patch("llm_client.urlopen", return_value=model_response('{"same_activity":true}')):
+            complete(task())
+        self.assertEqual(activity.pages, {HIIT.page_key})
+        self.assertEqual(len(self.app.ui.cards), 1)
+
+        self.now = activity.last_seen_at + 20 * 60
+        self.app._observe(web_snapshot(self.now, page=STRETCH))
+        task, complete = jobs.pop()
+        self.now += 1
+        with patch("llm_client.urlopen", return_value=model_response('{"same_activity":true}')):
+            complete(task())
+        self.assertIsNone(self.app.purpose_activity)
+        self.assertEqual(activity.pages, {HIIT.page_key})
+        self.assertEqual(len(self.app.ui.cards), 2)
+        self.assertEqual(self.app.ui.cards[-1][-1], "")
+
+    def test_purpose_does_not_delay_settlement_and_expires_after_continuous_work(self):
+        settings = self.app.settings
+        self.app.settings = replace(settings, triggers=replace(settings.triggers, focus_seconds=300))
+        activity = self.start_purpose()
+        for elapsed, active, since in ((1, True, 1), (119, False, None), (120, True, 120)):
+            self.now = NOW + elapsed
+            self.app._observe(Snapshot(self.now, [], WORK, active, False, True, None))
+            self.assertEqual(activity.work_since, None if since is None else NOW + since)
+        self.now = NOW + 239
+        working = Snapshot(self.now, [Span(NOW - 500, NOW - 100, WORK)], WORK, True, False, True, None)
+        self.app._observe(working)
+        self.assertIs(self.app.purpose_activity, activity)
+        self.assertEqual(self.app.quiz.raw_seconds, 300)
+        self.now += 1
+        self.app._observe(replace(working, now=self.now))
+        self.assertIsNone(self.app.purpose_activity)
+        self.assertEqual(len(self.app.ui.cards), 1)
+
+    def test_declaring_a_new_purpose_replaces_pages_and_logs_a_new_note(self):
+        old_activity = self.start_purpose()
+        self.now += 180
+        self.app._observe(web_snapshot(self.now, page=PAGE, stayed=180))
+        self.choose("purpose", "挑选手柄给周末用")
+        self.assertIsNot(self.app.purpose_activity, old_activity)
+        self.assertEqual(self.app.purpose_activity.pages, {PAGE.page_key})
+        self.assertEqual(self.app.purpose_activity.note, "挑选手柄给周末用")
+        self.assertEqual(self.browse_journal().count("有目的的生活活动"), 2)
+        self.assert_uncharged()
+
+    def test_explicit_finish_plan_and_mute_clear_the_current_purpose(self):
+        settings = self.app.settings
+        self.app.settings = replace(settings, browse_guard=replace(settings.browse_guard, cooldown_minutes=0))
+        for action in ("finish", "continue", "mute"):
+            with self.subTest(action=action):
+                self.now += 180
+                self.start_purpose()
+                self.now += 180
+                self.app._observe(web_snapshot(self.now, page=PAGE, stayed=180))
+                self.choose(action, "看完这期")
+                self.assertIsNone(self.app.purpose_activity)
+                if action == "continue":
+                    self.app._end_browse_plan()
+        self.assert_uncharged()
+
+    def test_wrap_up_disables_purpose_work_timer_and_expires_at_logical_day_start(self):
+        self.now = datetime(2026, 12, 7, 3, 55).timestamp()
+        self.app._enter_wrap_up(notify=False)
+        activity = self.start_purpose()
+        working = Snapshot(self.now, [], WORK, True, False, True, None)
+        for _ in range(2):
+            self.now += 120
+            self.app._observe(replace(working, now=self.now))
+            self.assertIs(self.app.purpose_activity, activity)
+            self.assertIsNone(activity.work_since)
+        self.now += 60
+        self.app.polling = True
+        self.app._tick()
+        self.assertIsNone(self.app.purpose_activity)
+        self.assert_uncharged()
+
     def test_nonwork_threshold_close_cooldown_and_todos(self):
         append_todo(self.app.settings.journal, TODO, datetime.fromtimestamp(self.now))
         desktop = Context("Steam.exe", "商城", "distraction")
-        self.app._observe(replace(web_snapshot(self.now), current=desktop, distraction_is_web=False))
+        self.app._observe(replace(web_snapshot(self.now), current=desktop))
         self.app._observe(web_snapshot(self.now, stayed=179))
         self.assertFalse(self.app.ui.cards)
         self.now += 1
         self.app._observe(web_snapshot(self.now, stayed=180))
-        question, banner, todos, durations, _, _ = self.app.ui.cards[0]
+        question, banner, todos, durations, *_ = self.app.ui.cards[0]
         self.assertIn("3.0 分钟", banner)
         self.assertIn(PAGE.page_title, question["question"])
         self.assertEqual(todos, [TODO])
-        self.assertEqual(durations, (15, 30, 45))
+        self.assertEqual(durations, (15,))
         self.choose("dismiss")
         self.now += 60
         self.app._observe(web_snapshot(self.now))
         self.assertEqual(len(self.app.ui.cards), 1)
         self.assert_uncharged()
+
+    def test_cross_site_window_survives_chat_and_excludes_afk_and_stale_seconds(self):
+        start = self.now - 300
+        tabs = [
+            Event(start - 100, start + 130, {"title": "文章", "url": "https://reader.example", "incognito": False}),
+            Event(start + 240, self.now, {"title": "SillyTavern", "url": "http://127.0.0.1:8000", "incognito": False}),
+        ]
+        windows = [
+            Event(start - 170, start - 100, {"app": WORK.app, "title": WORK.title}),
+            Event(start - 100, start + 130, {"app": PAGE.app, "title": "文章"}),
+            Event(start + 130, start + 240, {"app": "WeChat.exe", "title": "微信"}),
+            Event(start + 240, self.now, {"app": PAGE.app, "title": "SillyTavern"}),
+        ]
+        tracker = ReplayTracker(self.app.settings, windows, tabs)
+        with patch("aw_tracker.time", return_value=self.now):
+            for away_seconds in (11, 10):
+                tracker.buckets["aw-watcher-afk_test"] = [
+                    Event(start - 170, start + 30, {"status": "not-afk"}),
+                    Event(start + 30, start + 30 + away_seconds, {"status": "afk"}),
+                    Event(start + 30 + away_seconds, self.now, {"status": "not-afk"}),
+                ]
+                self.app._observe(tracker.poll(start - 170))
+                self.assertEqual(len(self.app.ui.cards), int(away_seconds == 10))
 
     def test_wrap_up_keeps_guard_polling_without_capture_or_work(self):
         self.app._enter_wrap_up(notify=False)
@@ -398,7 +686,7 @@ class AppTests(unittest.TestCase):
         self.assertIn("刚结束 VALORANT（约 65 分钟，8 分钟前结束）", self.app.ui.cards[0][1])
         self.assert_uncharged()
 
-    def test_intentional_window_suppresses_work_recall_and_renews_once(self):
+    def test_intentional_window_keeps_deadline_across_sites_and_closes_without_renewal(self):
         self.app._observe(web_snapshot(self.now))
         self.choose("continue", "看完这期测评")
         first_until = self.now + 15 * 60
@@ -410,30 +698,26 @@ class AppTests(unittest.TestCase):
         self.assertIn("22:00 · 计划内刷网页 15 分钟", note.read_text(encoding="utf-8"))
         work = [Span(self.now - 600, self.now - 240, WORK)]
         self.now += 60
-        self.app._observe(web_snapshot(self.now, work=work))
+        other_site = Context("chrome.exe", "本地站点", "browse", "chrome")
+        self.app._observe(replace(web_snapshot(self.now, work=work), current=other_site))
+        self.assertEqual(self.app.checkpoint.intentional_until, first_until)
         self.assertEqual(len(self.app.ui.cards), 1)
         self.assertIsNone(self.app.quiz)
         self.now = first_until
         self.app._observe(web_snapshot(self.now, work=work))
         self.assertIsNone(self.app.ui.gap)
-        self.assertIn("上一轮计划内刷网页已到时间，此前写下：看完这期测评", self.app.browse_prompt.context)
-        self.assertTrue(self.app.ui.cards[-1][1].startswith("上一轮计划内刷网页已到时间"))
-        self.assertEqual(self.app.browse_renewals, 1)
+        self.assertIn("看完这期测评", self.app.ui.cards[-1][1] + self.app.browse_prompt.context)
+        self.assertTrue(self.app.ui.cards[-1][6])
         self.app._observe(web_snapshot(self.now + 1, work=work))
         self.assertEqual(len(self.app.ui.cards), 2)
         self.choose("continue", "只看完对比片段")
-        self.assertEqual(self.app.ui.gap, ("计划内刷网页", (), "目标：只看完对比片段"))
-        self.now += 15 * 60
-        self.app._observe(Snapshot(self.now, [], WORK, True, True, True, None))
-        self.assertEqual(len(self.app.ui.cards), 2)
-        self.assertEqual(self.ledger.checkpoint().intentional_note, "")
+        self.assertEqual(self.ledger.checkpoint().intentional_until, 0)
         self.assert_uncharged()
 
     def test_continuous_work_ends_browse_plan_and_starts_settlement_in_same_poll(self):
         settings = self.app.settings
         self.app.settings = replace(settings, triggers=replace(settings.triggers, focus_seconds=300))
-        self.app._save_manual_browse_plan(15, "看完这期", False)
-        self.app.browse_renewals = 1
+        self.app._save_manual_browse_plan(15, "看完这期")
         start = self.now
         work = [Span(start - 600, start - 210, WORK)]
 
@@ -443,8 +727,7 @@ class AppTests(unittest.TestCase):
         ):
             with self.subTest(elapsed=elapsed):
                 self.now = start + elapsed
-                self.app._observe(Snapshot(self.now, work, current, active, False, True, None,
-                                           distraction_is_web=current == PAGE))
+                self.app._observe(Snapshot(self.now, work, current, active, False, True, None))
                 self.assertEqual(self.app.intentional_work_since, None if since is None else start + since)
                 self.assertEqual(self.ledger.checkpoint().intentional_until, start + 900)
                 self.assertIsNone(self.app.quiz)
@@ -454,7 +737,6 @@ class AppTests(unittest.TestCase):
         self.app._observe(Snapshot(self.now, work, WORK, True, True, True, None))
         state = self.ledger.checkpoint()
         self.assertEqual((state.intentional_until, state.intentional_note), (0, ""))
-        self.assertEqual(self.app.browse_renewals, 0)
         self.assertIsNone(self.app.intentional_work_since)
         self.assertEqual(self.app.distraction_resume_at, self.now)
         self.assertEqual(self.app.ui.notices, [("刷网页提醒", "检测到已连续回到工作，已自动结束计划内刷网页。")])
@@ -464,8 +746,19 @@ class AppTests(unittest.TestCase):
                          ("focus", "pending"))
         self.assertEqual(self.app.quiz.raw_seconds, 300)
 
+    def test_editing_plan_keeps_deadline_and_expiry_off_web_is_silent(self):
+        self.app._save_manual_browse_plan(15, "读完文章")
+        self.now += 60
+        self.app._save_manual_browse_plan(15, "读完这一段")
+        self.assertEqual(self.app.checkpoint.intentional_until, NOW + 900)
+        self.assertEqual(self.app.checkpoint.intentional_note, "读完这一段")
+        self.now = NOW + 900
+        self.app._observe(Snapshot(self.now, [], WORK, True, False, True, None))
+        self.assertFalse(self.app.ui.cards)
+        self.assertEqual(self.app.checkpoint.intentional_until, 0)
+
     def test_wrap_up_resets_work_timer_and_zero_disables_automatic_end(self):
-        self.app._save_manual_browse_plan(15, "", False)
+        self.app._save_manual_browse_plan(15, "")
         self.app._observe(Snapshot(self.now, [], WORK, True, False, True, None))
         self.assertEqual(self.app.intentional_work_since, self.now)
         self.app._enter_wrap_up(notify=False)
@@ -493,11 +786,12 @@ class AppTests(unittest.TestCase):
         self.assertEqual(len(self.app.ui.cards), 1)
         self.app.tracker = None
         self.app._tick()
-        self.app._save_manual_browse_plan(500, "读一篇文章", False)
+        self.now = datetime(2026, 12, 7, 3, 55).timestamp()
+        self.app._save_manual_browse_plan(15, "读一篇文章")
         self.assertEqual(self.ledger.checkpoint().intentional_until, datetime(2026, 12, 7, 4).timestamp())
-        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 300:00")
+        self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 5:00")
         note = daily_note_path(self.app.settings.journal, datetime.fromtimestamp(self.now))
-        self.assertIn("23:00 · 计划内刷网页至 04:00", note.read_text(encoding="utf-8"))
+        self.assertIn("03:55 · 计划内刷网页至 04:00", note.read_text(encoding="utf-8"))
         self.now = datetime(2026, 12, 7, 4).timestamp()
         self.app.polling = True
         self.app._tick()
@@ -507,19 +801,41 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(self.app.ui.gap)
         self.assert_uncharged()
 
-    def test_legacy_recall_keeps_priority_with_work_progress(self):
+    def test_work_progress_uses_web_guard_at_three_minutes(self):
         recalls = []
         self.app._start_quiz = lambda quiz, frames: recalls.append(quiz)
         work = [Span(self.now - 600, self.now - 240, WORK)]
         self.app._observe(web_snapshot(self.now, stayed=90, work=work))
         self.assertFalse(self.app.ui.cards)
+        self.assertFalse(recalls)
+        self.app._observe(web_snapshot(self.now, stayed=180, work=work))
+        self.assertEqual(len(self.app.ui.cards), 1)
+        self.assertFalse(recalls)
+
+    def test_threshold_waits_for_return_to_a_nonwork_page(self):
+        snapshot = web_snapshot(self.now, stayed=190)
+        self.app._observe(replace(snapshot, current=WORK))
+        self.app._observe(replace(snapshot, active=False))
+        self.assertFalse(self.app.ui.cards)
+        self.app._observe(web_snapshot(self.now + 60, stayed=130))
+        self.assertFalse(self.app.ui.cards)
+        self.app._observe(web_snapshot(self.now + 110, stayed=180))
+        self.assertEqual(len(self.app.ui.cards), 1)
+
+    def test_desktop_distraction_keeps_its_work_recall(self):
+        recalls = []
+        self.app._start_quiz = lambda quiz, frames: recalls.append(quiz)
+        work = [Span(self.now - 600, self.now - 240, WORK)]
+        self.app._observe(Snapshot(self.now, work, Context("Steam.exe", "商城", "distraction"),
+                                   True, False, True, ("distraction", self.now - 90)))
         self.assertEqual(recalls[0].title, main.RECALL_TITLE["distraction"])
 
     def test_leisure_cancels_pending_recall_and_late_browse_result(self):
         jobs = []
         self.app._background = lambda task, complete, failure: jobs.append((task, complete, failure))
         work = [Span(self.now - 600, self.now - 240, WORK)]
-        self.app._observe(web_snapshot(self.now, work=work))
+        self.app._observe(Snapshot(self.now, work, Context("Steam.exe", "商城", "distraction"),
+                                   True, False, True, ("distraction", self.now - 90)))
         self.assertIsNotNone(self.app.quiz)
         self.app._observe(Snapshot(self.now, work, GAME, True, False, True, None, leisure_since=self.now))
         self.assertIsNone(self.app.quiz)
@@ -551,6 +867,16 @@ class AppTests(unittest.TestCase):
         self.choose("finish", "打开代码")
         self.assertEqual(switched, [(work, distraction)])
         self.assert_uncharged()
+
+    def test_switch_to_work_tab_before_generated_card_is_silent(self):
+        jobs = []
+        self.app._background = lambda task, complete, failure: jobs.append((task, complete))
+        self.app._observe(web_snapshot(self.now))
+        self.app.windows.current_foreground = lambda browser: WindowRef(2, 2, PAGE.app, "GitHub - Google Chrome", browser)
+        task, complete = jobs.pop()
+        complete(task())
+        self.assertFalse(self.app.ui.cards)
+        self.assertIsNone(self.app.browse_prompt)
 
     def test_gap_poll_tracks_external_edits_and_clears_completed_or_removed_fillers(self):
         settings = self.app.settings.journal
@@ -625,10 +951,10 @@ class AppTests(unittest.TestCase):
         work_anchor = ("主线任务", ("等构建",), "填缝中：发回执")
         self.assertEqual(self.app.ui.gap, work_anchor)
 
-        self.app._save_manual_browse_plan(15, "看完测评", False)
+        self.app._save_manual_browse_plan(15, "看完测评")
         self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 15:00")
         self.assertTrue(self.app._start_exploration("查一个问题"))
-        self.app._save_manual_browse_plan(15, "只看完对比片段", False)
+        self.app._save_manual_browse_plan(15, "只看完对比片段")
         self.assertEqual(self.app.ui.gap[0], "查一个问题")
         self.app.polling = True
         self.now += 60
@@ -646,7 +972,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.ui.gap, work_anchor)
 
     def test_browse_countdown_survives_wrap_up_and_restarts_from_ledger(self):
-        self.app._save_manual_browse_plan(15, "读两页", False)
+        self.app._save_manual_browse_plan(15, "读两页")
         self.app._enter_wrap_up(notify=False)
         self.assertEqual(self.app.ui.gap_detail, "计划内刷网页 · 15:00")
         self.now += 28
