@@ -423,19 +423,42 @@ class Ledger:
                               (record_id,)).fetchone()
         return row[0], row[1]
 
+    def adjust_settlement(self, record_id: int, status: str, ratio: float, grade: Grade | None = None,
+                          *, comment: str | None = None) -> tuple[float, int, int]:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT raw_seconds, deduction_seconds FROM work WHERE id = ? AND kind = 'settlement' "
+                "AND status NOT IN ('pending', 'explore')", (record_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"找不到已结算账目 #{record_id}")
+            credited, cents = self._credit(row["raw_seconds"], row["deduction_seconds"], ratio)
+            final_comment = comment if comment is not None else (grade.comment if grade is not None else None)
+            self.db.execute(
+                "UPDATE work SET status = ?, ratio = ?, credited_seconds = ?, reward_cents = ?, pseudo_work = 0, "
+                "score = COALESCE(?, score), comment = COALESCE(?, comment) WHERE id = ?",
+                (status, ratio, credited, cents, grade.score if grade is not None else None, final_comment, record_id),
+            )
+            self._restore_pseudo_segments(record_id)
+            return credited, cents, self.balance()
+
+    def _restore_pseudo_segments(self, record_id: int) -> None:
+        self.db.execute("UPDATE focus_segments SET kind = 'work' WHERE work_id = ? AND kind = 'pseudo_work'", (record_id,))
+
     def restore_pseudo_work(self, record_id: int) -> tuple[float, int, int]:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            row = self.db.execute("SELECT pseudo_work, original_status, original_credited_seconds, original_reward_cents "
-                                  "FROM work WHERE id = ?", (record_id,)).fetchone()
+            row = self.db.execute("SELECT pseudo_work, original_status, original_credited_seconds, original_reward_cents, "
+                                  "credited_seconds, reward_cents FROM work WHERE id = ?", (record_id,)).fetchone()
             if row is None or not row["original_status"]:
                 raise ValueError(f"找不到可恢复的伪工作账目 #{record_id}")
+            if not row["pseudo_work"]:
+                return row["credited_seconds"], row["reward_cents"], self.balance()
             credited, cents = row["original_credited_seconds"], row["original_reward_cents"]
-            if row["pseudo_work"]:
-                self.db.execute("UPDATE work SET status = ?, credited_seconds = ?, reward_cents = ?, pseudo_work = 0 "
-                                "WHERE id = ? AND pseudo_work = 1", (row["original_status"], credited, cents, record_id))
-                self.db.execute("UPDATE focus_segments SET kind = 'work' WHERE work_id = ? AND kind = 'pseudo_work'",
-                                (record_id,))
+            self.db.execute("UPDATE work SET status = ?, credited_seconds = ?, reward_cents = ?, pseudo_work = 0 "
+                            "WHERE id = ?", (row["original_status"], credited, cents, record_id))
+            self._restore_pseudo_segments(record_id)
             return credited, cents, self.balance()
 
     def settle_orphaned_pending(self, ratio: float, comment: str = "异常中断自动保底入账") -> list[tuple[int, float, int]]:

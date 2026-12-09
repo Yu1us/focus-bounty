@@ -30,7 +30,7 @@ from focus import (Block, Goal, GoalSpan, LongAwaySplit, build_block, find_long_
                    recall_penalty, split_by_day, subtract_intervals)
 from hotkey import HotkeyListener
 from journal import (FocusState, TodoItem, append_browse_note, append_exploration_note, append_motivation_moment,
-                     append_pseudo_work_correction, append_todo, complete_todo, daily_note_path,
+                     append_settlement_correction, append_todo, complete_todo, daily_note_path,
                      read_daily_context_excerpt, read_focus_state, set_focus, toggle_focus_step,
                      toggle_focus_step_waiting, update_todo_meta, upsert_time_flow_summary)
 from journal import append_entry as append_journal_entry
@@ -2227,6 +2227,7 @@ class App:
         pseudo = bool(quiz.record_id is not None and grade is not None and grade.pseudo_work)
         show_card = pseudo or (self.monitoring and grade is not None
                                and not quiz.silent_grading and self.ui.quiz_window_visible())
+        low_grade = False
         result_title = ""
         result_message = ""
         status_label = ""
@@ -2251,13 +2252,14 @@ class App:
             result_message = f"{score}\n本区块扣减 {deduction / 60:.2f} 分钟。"
         if quiz.record_id is not None:
             status, ratio = scoring.result(grade.score) if grade else ("skipped", scoring.skip_ratio)
+            low_grade = grade is not None and status in {"partial", "failed"}
+            show_card = show_card or low_grade
             credited, cents = self.ledger.settle(quiz.record_id, status, ratio, grade, pseudo_work=pseudo)
             status_label = RESULT["pseudo_work" if pseudo else status]
             settled_cents = cents
-            message = (f"#{quiz.record_id} {status_label}，入账 {credited / 60:.2f} 分钟，"
-                       f"奖励 {amount_text(cents)} {self.settings.reward_unit}。")
+            message = self._settlement_message(quiz.record_id, status_label, credited, cents)
             feedback = f"\n得分 {grade.score:g}：{grade.comment}" if grade else ""
-            result_title = "请确认这段工时" if pseudo else "工作区块已入账"
+            result_title = "请确认这段工时" if pseudo or low_grade else "工作区块已入账"
             if pseudo:
                 original_seconds, original_cents = self.ledger.pseudo_work_original(quiz.record_id)
                 original_message = (f"本段默认按伪工作记 0 积分。原评阅可入账 {original_seconds / 60:.2f} 分钟 / "
@@ -2298,34 +2300,89 @@ class App:
             self.ui.notify(result_title, result_message.replace("\n", " "))
         self._finish_quiz(keep_window=show_card)
         self._after_settlement()
-        if show_card and result_title:
-            if pseudo:
-                self.ui.show_result(result_title, result_message, focus=quiz.focus if focus is not None else None,
-                                    grade=grade, focus_settings=self.settings.journal, focus_changed=self._sync_gap_anchor,
-                                    restore_pseudo=lambda: self._restore_pseudo_work(quiz.record_id, block_start, block_end),
-                                    on_close=self.stop if not self.monitoring else None)
-                return
-            if quiz.recall is None and focus is not None:
-                self.ui.show_result(result_title, result_message, focus=quiz.focus, grade=grade,
-                                    focus_settings=self.settings.journal, focus_changed=self._sync_gap_anchor)
-                return
-            self.ui.show_result(result_title, result_message)
+        if not show_card or not result_title:
+            return
+
+        restore_pseudo = None
+        restore_work = None
+        regrade = None
+        if pseudo:
+            restore_pseudo = lambda: self._restore_pseudo_work(quiz.record_id, block_start, block_end)
+        if low_grade and not pseudo:
+            restore_work = lambda: self._restore_work(quiz.record_id, block_start, block_end)
+            best_score = grade.score
+            correction = ""
+
+            def request_regrade(supplement: str, complete: Callable[[str, bool], None],
+                                failure: Callable[[str], None]) -> None:
+                def reviewed(review: Grade) -> None:
+                    nonlocal best_score, ratio, credited, cents, correction
+                    score = max(best_score, review.score)
+                    status, new_ratio = scoring.result(score)
+                    if new_ratio > ratio:
+                        try:
+                            credited, cents, balance = self.ledger.adjust_settlement(
+                                quiz.record_id, status, new_ratio, replace(review, score=score, level=status),
+                            )
+                        except (ValueError, sqlite3.Error) as error:
+                            failure(str(error))
+                            return
+                        ratio = new_ratio
+                        correction = f"\n当前余额 {amount_text(balance)} {self.settings.reward_unit}。"
+                        correction += self._write_work_correction(
+                            quiz.record_id, block_start, block_end, credited, cents, reason="补答重判",
+                        )
+                    best_score = score
+                    message = self._settlement_message(quiz.record_id, RESULT[status], credited, cents)
+                    complete(f"{message}\n得分 {score:g}：{review.comment}{correction}", status == "passed")
+
+                self._background(
+                    lambda: self.llm.grade(quiz.questions, quiz.answers, scoring, trace=quiz.trace,
+                                           focus=quiz.focus_context, supplement=supplement),
+                    reviewed,
+                    lambda _error: failure("重新评阅未完成，请重试。"),
+                )
+
+            regrade = request_regrade
+        self.ui.show_result(result_title, result_message,
+                            focus=quiz.focus if quiz.recall is None and focus is not None else None, grade=grade,
+                            focus_settings=self.settings.journal, focus_changed=self._sync_gap_anchor,
+                            restore_pseudo=restore_pseudo, restore_work=restore_work, regrade=regrade,
+                            on_close=self.stop if not self.monitoring else None)
+
+    def _settlement_message(self, record_id: int, status_label: str, credited: float, cents: int) -> str:
+        return (f"#{record_id} {status_label}，入账 {credited / 60:.2f} 分钟，"
+                f"奖励 {amount_text(cents)} {self.settings.reward_unit}。")
 
     def _restore_pseudo_work(self, record_id: int, started_at: float | None, ended_at: float | None) -> str:
-        credited, cents, balance = self.ledger.restore_pseudo_work(record_id)
+        return self._restore_work(record_id, started_at, ended_at, pseudo=True)
+
+    def _restore_work(self, record_id: int, started_at: float | None, ended_at: float | None,
+                      *, pseudo: bool = False) -> str:
+        reason = "手动确认正常工时"
+        credited, cents, balance = self.ledger.adjust_settlement(
+            record_id, "passed", self.settings.scoring.pass_ratio,
+        )
+        correction = self._write_work_correction(record_id, started_at, ended_at, credited, cents,
+                                                 reason=reason, pseudo=pseudo)
         unit = self.settings.reward_unit
+        return (f"#{record_id} 已恢复 {credited / 60:.2f} 分钟，奖励 {amount_text(cents)} {unit}。"
+                f"\n当前余额 {amount_text(balance)} {unit}。{correction}")
+
+    def _write_work_correction(self, record_id: int, started_at: float | None, ended_at: float | None,
+                               credited: float, cents: int, *, reason: str, pseudo: bool = False) -> str:
         when = datetime.fromtimestamp(ended_at or time())
-        path = append_pseudo_work_correction(self.settings.journal, record_id=record_id, credited_seconds=credited,
-                                             reward_cents=cents, reward_unit=unit, when=when)
+        path = append_settlement_correction(
+            self.settings.journal, record_id=record_id, credited_seconds=credited,
+            reward_cents=cents, reward_unit=self.settings.reward_unit, reason=reason, when=when, pseudo=pseudo,
+        )
         day = logical_day(started_at or when.timestamp(), self.settings.triggers.day_start_hour)
         flow_path = self._write_time_flow(day)
         if self.settings.journal.enabled and (path is None or flow_path is None):
-            raise ValueError("工时已恢复，日记更正未能写完。可点同一按钮重试。")
-        message = (f"#{record_id} 已恢复 {credited / 60:.2f} 分钟，奖励 {amount_text(cents)} {unit}。"
-                   f"\n当前余额 {amount_text(balance)} {unit}。")
-        if path is not None:
-            message += f"\n更正已记入 {path.name}"
-        return message
+            if pseudo:
+                raise ValueError("工时已恢复，日记更正未能写完。可点同一按钮重试。")
+            return "\n工时已入账，日记更正未能写完。"
+        return f"\n更正已记入 {path.name}" if path is not None else ""
 
     def _after_settlement(self) -> None:
         if self.switch_after_settlement:

@@ -827,8 +827,11 @@ class LLMClient:
 
     def grade(self, questions: list[Question], answers: list[str], scoring: Scoring, *,
               trace: list[dict[str, str | float]] | None = None, recall: bool = False,
-              recall_trigger: str = "", focus: FocusContext | None = None) -> Grade:
+              recall_trigger: str = "", focus: FocusContext | None = None, supplement: str = "") -> Grade:
+        supplement = supplement.strip()
         if self.offline:
+            if supplement and any(len(text.strip()) >= 4 for text in (*answers, supplement)):
+                return Grade(100, "本地样例判分完成", "passed")
             if recall and recall_trigger == "distraction":
                 ok = bool(answers and len(answers[0].strip()) >= 4)
                 score = 90 if ok else 40
@@ -842,7 +845,7 @@ class LLMClient:
         if recall and recall_trigger == "distraction":
             mode_hint = (
                 "本次为娱乐停留后的破冰拉回提问，只要用户选定或写出了一个具体、可立即动手的最小起步动作"
-                "（哪怕简短口语化）或打断前具体进度，即属于有效回归承诺，应给 passed 高分（85-95 分）。"
+                "（哪怕简短口语化）或打断前具体进度，即属于有效回归承诺，应给 passed。"
             )
         elif recall:
             mode_hint = "本次为分心/离开后的拉回提问，只要用户清晰说出了打断前的具体进度或明确可执行的下一步，即可给高分。"
@@ -874,25 +877,30 @@ class LLMClient:
         pass_floor = scoring.pass_score
         partial_floor = scoring.partial_score
         prompt = (
-            f"{mode_hint}你的职责是验证用户刚才是否确实投入心智在推进真实任务（防挂机与敷衍），"
-            "而不是批改长篇书面报告。请先基于证据判断档位，再给出与档位相符的分数（0 到 100），空答计零。\n"
+            f"{mode_hint}评阅只防纯挂机、纯敷衍与明显编造，不是严格考试批改。"
+            "请先基于证据判断档位，再给出与档位相符的分数（0 到 100），空答计零。\n"
             "反偏置原则（必须遵守）：\n"
             "1. 反篇幅偏置：一句话如果包含具体技术/业务信息，简短口语化也可给高分，禁止因字数少而降档。\n"
             "2. 反“必须出结论”偏置：阅读、调研、理解旧实验、排错阶段尚未得出结论完全正常；只要说清了正在核对的具体对象、"
             "方法细节、卡点或下一步动作之一，即属于扎实投入，不得因“缺少结论”降为 partial。\n"
             "3. 反连环题扣分：若题目包含“或”或多个角度，用户只要把其中任一核心点答实在，即按通过给分。\n"
             "4. 开卷与同义表述：允许用户对照材料回忆后用自己的话表达，也允许同义表述，不抠字眼；无截图的开放复盘题不要因为你未看到屏幕正文而扣分。\n"
+            "5. 反“按出题角度抠分”：题目问 A，用户回答同一段工作中实际推进或卡住的 B，只要与工作轨迹相符、"
+            "体现真实推进或思考，直接给 passed 满分（100 分）。不得因侧重点不同降到 partial。\n"
             "三档行为锚点：\n"
-            f"- passed（{pass_floor:g}-100 分）：与工作摘要一致，且包含至少一项具体细节（具体模块/参数/概念/论文方法/报错/卡点/改动/可执行下一步）。"
-            "例：“在核对之前实验里的 workload 参数和 baseline 对照设置，还没跑出结论” → 虽无结论但具体实在，应给 passed（85-92 分）。\n"
-            f"- partial（{partial_floor:g}-{pass_floor - 1:g} 分）：方向大致沾边，但几乎没有具体内容，仅泛泛复述活动本身。"
-            "例：“在看之前的实验安排，还在理解中” → 看不出具体看了哪块或什么问题，给 partial（60-72 分）。\n"
-            f"- failed（0-{partial_floor - 1:g} 分）：纯敷衍空话（“看了论文”“写了代码”“继续干活”）、空答，或明显答非所问/与轨迹矛盾。\n"
+            f"- passed（{pass_floor:g}-100 分）：与已有工作轨迹相符，且体现至少一项具体的推进、思考、卡点或可执行下一步。"
+            "例如“在核对之前实验里的 workload 参数和 baseline 对照设置，还没跑出结论”应通过。\n"
+            f"- partial（至少 {partial_floor:g} 分且低于 {pass_floor:g} 分）：只有内容明显泛泛空洞、看不出具体推进才给这一档。"
+            "例如“在看之前的实验安排，还在理解中”。\n"
+            f"- failed（0 分至低于 {partial_floor:g} 分）：仅限空答、纯敷衍套话（如“继续干活”）或与轨迹明显矛盾。\n"
             '请严格按“先评语和档位、后分数”的顺序输出 JSON，并确保 score 落在对应 level 的分数段内：'
-            '{"comment": "一句简洁实在的评语", "level": "passed", "score": 88}。'
+            '{"comment": "一句简洁实在的评语", "level": "passed", "score": 100}。'
             f"{goal_line}{pseudo_line}{context_line}\n"
-            f"题目和作答：{json.dumps(list(zip(questions, answers)), ensure_ascii=False)}"
+            f"题目和作答：{json.dumps({'题目': questions, '作答': answers}, ensure_ascii=False)}"
         )
+        if supplement:
+            prompt += ("\n请把原题、原作答和用户补充说明合在一起，按同一口径重新评阅。"
+                       f"\n用户补充说明：{json.dumps(supplement, ensure_ascii=False)}")
         data = self._request(prompt, ())
         score = data.get("score")
         if type(score) not in (int, float) or not 0 <= score <= 100:

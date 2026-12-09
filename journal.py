@@ -837,19 +837,37 @@ def append_exploration_note(settings: JournalSettings, *, title: str, started_at
 
 def append_pseudo_work_correction(settings: JournalSettings, *, record_id: int, credited_seconds: float,
                                   reward_cents: int, reward_unit: str, when: datetime | None = None) -> Path | None:
+    return append_settlement_correction(settings, record_id=record_id, credited_seconds=credited_seconds,
+                                        reward_cents=reward_cents, reward_unit=reward_unit, reason="手动确认正常工时",
+                                        when=when, pseudo=True)
+
+
+def append_settlement_correction(settings: JournalSettings, *, record_id: int, credited_seconds: float,
+                                 reward_cents: int, reward_unit: str, reason: str,
+                                 when: datetime | None = None, pseudo: bool = False) -> Path | None:
     path = daily_note_path(settings, when)
     if path is None:
         return None
     level = min(6, _heading_level(settings.section_heading) + 1)
-    heading = f"{'#' * level} 伪工作更正 #{record_id}"
-    entry = (f"{heading}\n- 已按正常工时恢复 {credited_seconds / 60:.2f} 分钟，"
-             f"奖励 {amount_text(reward_cents)} {reward_unit}。")
+    label = "伪工作更正" if pseudo else "工时更正"
+    heading = f"{'#' * level} {label} #{record_id}"
+    body = (f"- 入账调整为 {credited_seconds / 60:.2f} 分钟，"
+            f"奖励 {amount_text(reward_cents)} {reward_unit}（{reason}）。")
 
     def edit(existing: str) -> str:
-        markdown, end, _ = _markdown_lines(existing.splitlines(keepends=True))
-        if _section(markdown, heading, end) is not None:
-            return existing
-        return _insert_under_section(existing, settings.section_heading, entry)
+        lines = existing.splitlines(keepends=True)
+        markdown, end, _ = _markdown_lines(lines)
+        correction = _section(markdown, heading, end)
+        if correction is None:
+            return _insert_under_section(existing, settings.section_heading, f"{heading}\n{body}")
+        start, end = correction
+        newline = "\r\n" if "\r\n" in existing else "\n"
+        body_at = start + 1
+        if body_at < end and lines[body_at].startswith(("- 入账调整为 ", "- 已按正常工时恢复 ")):
+            lines[body_at] = body + newline
+            return "".join(lines)
+        lines[start:body_at] = [heading + newline, body + newline]
+        return "".join(lines)
 
     return _write(path, edit, create=True)
 

@@ -394,8 +394,13 @@ class OpenBookPromptTests(unittest.TestCase):
         self.assertIn("140 分钟", frame_text)
         self.assertIn("AI 工具", frame_text)
         self.assertIn("开卷复盘", captured[1]["messages"][1]["content"])
-        self.assertIn("开卷复盘", captured[2]["messages"][1]["content"])
-        self.assertIn("对照材料", captured[2]["messages"][1]["content"])
+        grade_prompt = captured[2]["messages"][1]["content"]
+        self.assertIn("开卷复盘", grade_prompt)
+        self.assertIn("对照材料", grade_prompt)
+        self.assertIn("按出题角度抠分", grade_prompt)
+        self.assertIn("passed（70-100 分）", grade_prompt)
+        offline = LLMClient(settings, offline=True)
+        self.assertEqual(offline.grade(q1, [""], scoring, supplement="核对了 AFK 截断").score, 100)
 
 
 class LongAwayDialogUITests(unittest.TestCase):

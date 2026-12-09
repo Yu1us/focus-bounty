@@ -2217,6 +2217,8 @@ class Desktop:
                     focus_settings: JournalSettings | None = None,
                     focus_changed: Callable[[], object] | None = None,
                     restore_pseudo: Callable[[], str] | None = None,
+                    restore_work: Callable[[], str] | None = None,
+                    regrade: Callable[[str, Callable[[str, bool], None], Callable[[str], None]], None] | None = None,
                     on_close: Callable[[], None] | None = None) -> None:
         window = self._prepare_quiz_window(title, "result")
         window.resizable(False, False)
@@ -2235,9 +2237,20 @@ class Desktop:
             if on_close is not None:
                 on_close()
 
+        def resize(*, center: bool = False) -> None:
+            window.update_idletasks()
+            width = max(480, window.winfo_reqwidth())
+            height = max(185, window.winfo_reqheight())
+            window.minsize(width, height)
+            if center:
+                self._center_window(window, width, height)
+                return
+            window.geometry(f"{width}x{height}")
+
+        restore = restore_pseudo or restore_work
         footer = tk.Frame(panel, bg=PANEL_BG)
         footer.pack(side="bottom", fill="x", pady=(14, 0))
-        done = _dialog_button(footer, "完成", close, primary=restore_pseudo is None, bold=True, padx=16, pady=6)
+        done = _dialog_button(footer, "完成", close, primary=restore is None, bold=True, padx=16, pady=6)
         done.pack(side="right")
 
         card = tk.Frame(panel, bg=PANEL_CARD, padx=14, pady=12,
@@ -2246,26 +2259,80 @@ class Desktop:
         result_label = tk.Label(card, text=message, bg=PANEL_CARD, fg=PANEL_INK, wraplength=460, justify="left",
                                 anchor="w", font=PANEL_FONT)
         result_label.pack(fill="both", expand=True)
-        restore_button = None
-        if restore_pseudo is not None:
-            appeal_feedback = tk.Label(card, bg=PANEL_CARD, fg=PANEL_ERROR, font=PANEL_FONT, anchor="w")
+        restore_button = regrade_button = supplement_input = None
+        if restore is not None:
+            remedies = tk.Frame(card, bg=PANEL_CARD)
+            remedies.pack(fill="x")
+            appeal_feedback = tk.Label(remedies, bg=PANEL_CARD, font=PANEL_FONT, anchor="w",
+                                       wraplength=460, justify="left")
 
-            def restore() -> None:
+            def report_appeal(text: str, *, error: bool = False) -> None:
+                appeal_feedback.configure(text=text, fg=PANEL_ERROR if error else PANEL_MUTED)
+                appeal_feedback.pack(fill="x", pady=(4, 0))
+                resize()
+
+            def refresh_result(updated: str, passed: bool) -> None:
+                result_label.configure(text=updated)
+                if passed:
+                    window.title("工作区块已入账")
+                    heading.configure(text="工作区块已入账")
+                    remedies.destroy()
+                    restore_button.destroy()
+                    if regrade_button is not None:
+                        regrade_button.destroy()
+                    done.focus_set()
+                resize()
+
+            def restore_full_credit() -> None:
                 try:
-                    restored = restore_pseudo()
+                    restored = restore()
                 except (ValueError, sqlite3.Error) as exc:
-                    appeal_feedback.configure(text=str(exc), wraplength=460, justify="left")
-                    appeal_feedback.pack(fill="x")
+                    report_appeal(str(exc), error=True)
                     return
-                window.title("工作区块已入账")
-                heading.configure(text="工作区块已入账")
-                result_label.configure(text=restored)
-                appeal_feedback.pack_forget()
-                restore_button.destroy()
-                done.focus_set()
+                refresh_result(restored, True)
 
-            restore_button = _dialog_button(footer, "误判了，按正常工时入账", restore, primary=True, bold=True)
+            restore_label = "误判了，按正常工时入账" if restore_pseudo is not None else "按正常工时入账"
+            restore_button = _dialog_button(footer, restore_label, restore_full_credit, primary=regrade is None, bold=True)
             restore_button.pack(side="right", padx=(0, 8))
+
+            if regrade is not None:
+                tk.Label(remedies, text="补说一句，重新评阅", bg=PANEL_CARD, fg=PANEL_GREEN,
+                         font=(PANEL_FONT[0], 10, "bold"), anchor="w").pack(fill="x", pady=(10, 0))
+                tk.Label(remedies, text="可补充刚才实际做的细节或背景。", bg=PANEL_CARD, fg=PANEL_MUTED,
+                         font=PANEL_FONT, anchor="w").pack(fill="x")
+                shell, supplement_input = _text_box(remedies, height=2)
+                shell.pack(fill="x", pady=(4, 0))
+
+                def reviewing(pending: bool) -> None:
+                    state = "disabled" if pending else "normal"
+                    regrade_button.configure(state=state)
+                    restore_button.configure(state=state)
+                    supplement_input.configure(state=state)
+
+                def reviewed(updated: str, passed: bool) -> None:
+                    if not remedies.winfo_exists():
+                        return
+                    reviewing(False)
+                    appeal_feedback.pack_forget()
+                    refresh_result(updated, passed)
+
+                def review_failed(error: str) -> None:
+                    if not remedies.winfo_exists():
+                        return
+                    reviewing(False)
+                    report_appeal(error, error=True)
+
+                def submit_supplement() -> None:
+                    supplement = supplement_input.get("1.0", "end-1c").strip()
+                    if not supplement:
+                        report_appeal("请先补充一句。", error=True)
+                        return
+                    reviewing(True)
+                    report_appeal("正在重新评阅…")
+                    regrade(supplement, reviewed, review_failed)
+
+                regrade_button = _dialog_button(footer, "补说并重判", submit_supplement, primary=True, bold=True)
+                regrade_button.pack(side="right", padx=(0, 8))
 
         goal_buttons: list[tk.Button] = []
         current = focus.current if focus is not None else None
@@ -2364,7 +2431,9 @@ class Desktop:
             render_buttons()
 
         def submit(event) -> str:
-            if event.widget is restore_button or event.widget in goal_buttons:
+            if event.widget is supplement_input:
+                return "break"
+            if event.widget in (restore_button, regrade_button) or event.widget in goal_buttons:
                 event.widget.invoke()
                 return "break"
             close()
@@ -2373,11 +2442,7 @@ class Desktop:
         window.protocol("WM_DELETE_WINDOW", close)
         window.bind("<Escape>", lambda event: close())
         window.bind("<Return>", submit)
-        window.update_idletasks()
-        width = max(480, window.winfo_reqwidth())
-        height = max(185, window.winfo_reqheight())
-        window.minsize(width, height)
-        self._center_window(window, width, height)
+        resize(center=True)
         window.deiconify()
         window.attributes("-topmost", True)
         window.lift()

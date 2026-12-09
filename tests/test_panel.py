@@ -25,7 +25,7 @@ from focus import build_block
 from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyListener
 from journal import append_todo, daily_note_path, read_focus_state, set_focus
 from ledger import Ledger
-from llm_client import FocusAnalysis, FocusQuestion, Grade
+from llm_client import FocusAnalysis, FocusQuestion, Grade, LLMError
 from main import App, Quiz, Recall
 from screen_capture import native
 from ui_popup import PANEL_CARD, PANEL_GREEN, PANEL_TINT
@@ -1178,10 +1178,112 @@ class PanelTests(_AppTestCase):
         self.widget(tk.Label, "已完成当前焦点", window=window)
         self.assertIn("- [x] 修复回放\n  - [x] 验证帧率", self.note.read_text(encoding="utf-8"))
 
+    def test_silent_low_score_opens_card_and_regrades_without_losing_credit(self):
+        append_todo(self.journal, "核对回放指标 #长远 @15m", set_as_focus=True)
+        block = build_block([Span(self.now - 240, self.now, Context("Code.exe", "回放采样", "work"))])
+        self.app._start_block(block, "focus")
+        self.run_action()
+        quiz = self.app.quiz
+        quiz.silent_grading = True
+        self.app.llm.offline = False
+        request = self.enterContext(patch.object(self.app.llm, "_request", side_effect=[
+            {"score": 62, "level": "partial", "comment": "细节较少"},
+            LLMError("请求超时"),
+            {"score": 30, "level": "failed", "comment": "仍需要细节"},
+            {"score": 70, "level": "passed", "comment": "说清了回放采样过程"},
+        ]))
+        window = self.ui._quiz_window
+        self.widget(tk.Text, window=window).insert("1.0", "在看回放")
+        self.widget(tk.Button, "提交答案", window=window).invoke()
+        self.run_action()
+        self.ui.close_quiz_window()
+        self.run_action()
+
+        window = self.ui._quiz_window
+        self.assertTrue(self.ui.quiz_window_visible())
+        self.assertEqual(self.ledger.balance(), 57)
+        editor = self.widget(tk.Text, window=window)
+        regrade = self.widget(tk.Button, "补说并重判", window=window)
+        restore = self.widget(tk.Button, "按正常工时入账", window=window)
+        editor.insert("1.0", "核对了回放的帧率采样间隔")
+        regrade.invoke()
+        self.widget(tk.Label, "正在重新评阅", window=window)
+        self.assertEqual((regrade.cget("state"), restore.cget("state")), ("disabled", "disabled"))
+        self.run_action()
+        self.widget(tk.Label, "重新评阅未完成", window=window)
+        self.assertEqual((regrade.cget("state"), restore.cget("state")), ("normal", "normal"))
+        self.assertEqual(self.ledger.balance(), 57)
+
+        regrade.invoke()
+        self.run_action()
+        self.widget(tk.Label, "得分 62：仍需要细节", window=window)
+        self.assertEqual(self.ledger.balance(), 57)
+        self.assertNotIn("工时更正", self.note.read_text(encoding="utf-8"))
+
+        regrade.invoke()
+        self.run_action()
+        self.assertIs(self.ui._quiz_window, window)
+        self.assertEqual(window.title(), "工作区块已入账")
+        self.assertFalse(editor.winfo_exists() or regrade.winfo_exists() or restore.winfo_exists())
+        self.widget(tk.Label, "得分 70：说清了回放采样过程", window=window)
+        self.assertEqual(self.ledger.balance(), 67)
+        row = self.ledger.db.execute("SELECT status, score, credited_seconds FROM work WHERE id = ?",
+                                     (quiz.record_id,)).fetchone()
+        self.assertEqual(tuple(row), ("passed", 70, 240))
+        note = self.note.read_text(encoding="utf-8")
+        self.assertIn(f"### 工时更正 #{quiz.record_id}\n- 入账调整为 4.00 分钟", note)
+        self.assertIn("补答重判", note)
+        self.assertIn("- 长远 4.0 分钟（100%）", note)
+        prompt = request.call_args.args[0]
+        for text in (quiz.questions[0]["question"], "在看回放", "核对了回放的帧率采样间隔", "回放采样", "核对回放指标"):
+            self.assertIn(text, prompt)
+
+    def test_manual_full_credit_replaces_correction_after_a_partial_regrade(self):
+        scoring = replace(self.app.settings.scoring, pass_ratio=0.95)
+        self.app.settings = replace(self.app.settings, scoring=scoring)
+        self.app.checkpoint = replace(self.app.checkpoint, deduction=60)
+        block = build_block([Span(self.now - 360, self.now, Context("Code.exe", "回放", "work"))])
+        grades = iter((Grade(35, "没说清", "failed"), Grade(58, "有了部分细节", "partial")))
+        self.app.llm.grade = lambda *args, **kwargs: next(grades)
+        self.app._start_block(block, "focus")
+        record_id = self.app.quiz.record_id
+        self.run_action()
+        window = self.ui._quiz_window
+        self.widget(tk.Text, window=window).insert("1.0", "在看回放")
+        self.widget(tk.Button, "提交答案", window=window).invoke()
+        self.run_action()
+        self.widget(tk.Button, "后台等待", window=window).invoke()
+        self.assertFalse(self.ui.quiz_window_visible())
+        self.run_action()
+        self.assertTrue(self.ui.quiz_window_visible())
+
+        editor = self.widget(tk.Text, window=window)
+        editor.insert("1.0", "在核对采样顺序")
+        self.widget(tk.Button, "补说并重判", window=window).invoke()
+        self.run_action()
+        self.widget(tk.Label, "部分通过，入账 4.25 分钟", window=window)
+        self.assertEqual(self.ledger.balance(), 71)
+        self.assertIn("补答重判", self.note.read_text(encoding="utf-8"))
+
+        restore = self.widget(tk.Button, "按正常工时入账", window=window)
+        restore.invoke()
+        self.assertIs(self.ui._quiz_window, window)
+        self.widget(tk.Label, "已恢复 4.75 分钟", window=window)
+        self.assertFalse(editor.winfo_exists() or restore.winfo_exists())
+        row = self.ledger.db.execute("SELECT status, ratio, credited_seconds, deduction_seconds FROM work WHERE id = ?",
+                                     (record_id,)).fetchone()
+        self.assertEqual(tuple(row), ("passed", 0.95, 285, 60))
+        self.assertEqual(self.ledger.balance(), 79)
+        note = self.note.read_text(encoding="utf-8")
+        self.assertEqual(note.count(f"### 工时更正 #{record_id}"), 1)
+        self.assertNotIn("补答重判", note)
+        self.assertIn("入账调整为 4.75 分钟，奖励 0.79", note)
+        self.assertIn("手动确认正常工时", note)
+
     def test_pseudo_work_appeal_updates_balance_and_note(self):
         append_todo(self.journal, "跑消融 #长远 @3m", set_as_focus=True)
         self.app.llm.grade = lambda *args, **kwargs: Grade(
-            92, "记录了正在讨论的内容", "passed", "drifted", pseudo_work=True,
+            58, "记录了正在讨论的内容", "partial", "drifted", pseudo_work=True,
             pseudo_work_reason="大部分时间在想怎么用完工具额度",
         )
         block = build_block([Span(self.now - 240, self.now, Context("Code.exe", "工具讨论", "work"))])
@@ -1190,6 +1292,7 @@ class PanelTests(_AppTestCase):
         window = self.submit_quiz("说了工具额度的用法")
         self.assertEqual(self.ledger.balance(), 0)
         self.widget(tk.Label, "大部分时间在想怎么用完工具额度", window=window)
+        self.widget(tk.Label, "原评阅可入账 3.40 分钟", window=window)
         self.widget(tk.Button, "误判了，按正常工时入账", window=window).invoke()
         self.widget(tk.Label, "已恢复 4.00 分钟", window=window)
         self.assertGreater(self.ledger.balance(), 0)
