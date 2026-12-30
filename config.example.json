@@ -77,7 +77,7 @@
     "api_protocol": "openai",
     "base_url": "https://api.kimi.com/coding/v1",
     "api_key": "",
-    "model": "k3-256k",
+    "model": "k3.2-flash",
     "fast_model": "",
     "timeout": 90,
     "user_agent": ""

@@ -114,8 +114,8 @@ notepad config.json
 
 | 接口类型 | `api_protocol` | `base_url` | `model` 示例 |
 |---|---|---|---|
-| **Kimi Code 国内** | `openai` | `https://api.kimi.com/coding/v1` | `k3-256k` |
-| **Kimi Code 国内** | `anthropic` | `https://api.kimi.com/coding/` | `k3-256k` |
+| **Kimi Code 国内** | `openai` | `https://api.kimi.com/coding/v1` | `k3.2-flash` |
+| **Kimi Code 国内** | `anthropic` | `https://api.kimi.com/coding/` | `k3.2-flash` |
 | **Kimi 开放平台国内** | `openai` | `https://api.moonshot.cn/v1` | `kimi-k3` |
 | **OpenAI / 兼容云端** | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` |
 | **Anthropic / 兼容云端** | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` |

@@ -114,8 +114,8 @@ Fill in `llm.api_key` in `config.json` (or set the `KIMI_API_KEY` environment va
 
 | Provider / Mode | `api_protocol` | `base_url` | `model` Example |
 |---|---|---|---|
-| **Kimi Code (CN)** | `openai` | `https://api.kimi.com/coding/v1` | `k3-256k` |
-| **Kimi Code (CN)** | `anthropic` | `https://api.kimi.com/coding/` | `k3-256k` |
+| **Kimi Code (CN)** | `openai` | `https://api.kimi.com/coding/v1` | `k3.2-flash` |
+| **Kimi Code (CN)** | `anthropic` | `https://api.kimi.com/coding/` | `k3.2-flash` |
 | **Kimi Open Platform (CN)** | `openai` | `https://api.moonshot.cn/v1` | `kimi-k3` |
 | **OpenAI / Compatible Cloud** | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` |
 | **Anthropic / Compatible Cloud** | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` |
