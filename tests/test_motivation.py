@@ -242,6 +242,16 @@ class MotivationLLMTests(unittest.TestCase):
                 with self.assertRaises(LLMError):
                     self.generate(client)
 
+    def test_accepts_label_symbol_variants(self):
+        client = LLMClient(self.settings)
+        variants = {"意外顺滑": "+ 意外顺滑", "－ 意外卡死 ": "- 意外卡死",
+                    "- 卡死->翻转": "- 卡死→翻转", "＋意外顺滑": "+ 意外顺滑"}
+        for returned, canonical in variants.items():
+            with self.subTest(label=returned):
+                response = {"label": returned, "question": FOLLOWUP.question, "options": list(CHOICES)}
+                with patch.object(client, "_request", return_value=response):
+                    self.assertEqual(self.generate(client).label, canonical)
+
     def test_retries_transient_errors_then_succeeds(self):
         client = LLMClient(self.settings)
         answer = {"label": FOLLOWUP.label, "question": FOLLOWUP.question, "options": list(CHOICES)}
