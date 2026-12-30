@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import tkinter as tk
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import main
@@ -240,6 +241,28 @@ class MotivationLLMTests(unittest.TestCase):
             with self.subTest(invalid=invalid), patch.object(client, "_request", return_value=valid | invalid):
                 with self.assertRaises(LLMError):
                     self.generate(client)
+
+    def test_retries_transient_errors_then_succeeds(self):
+        client = LLMClient(self.settings)
+        answer = {"label": FOLLOWUP.label, "question": FOLLOWUP.question, "options": list(CHOICES)}
+        body = BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(answer, ensure_ascii=False)}}]}).encode())
+        failures = [URLError("timed out"),
+                    HTTPError("https://api.example/v1", 503, "Service Unavailable", {}, BytesIO(b""))]
+        with (patch("llm_client.urlopen", side_effect=[*failures, body]) as request,
+              patch("llm_client.time") as clock):
+            self.assertEqual(self.generate(client), FOLLOWUP)
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual([call.args[0] for call in clock.sleep.call_args_list], [1, 2])
+
+    def test_persistent_http_error_is_not_retried(self):
+        client = LLMClient(self.settings)
+        error = HTTPError("https://api.example/v1", 403, "Forbidden", {}, BytesIO(b"invalid key"))
+        with (patch("llm_client.urlopen", side_effect=error) as request,
+              patch("llm_client.time") as clock,
+              self.assertRaisesRegex(LLMError, "HTTP 403")):
+            self.generate(client)
+        self.assertEqual(request.call_count, 1)
+        clock.sleep.assert_not_called()
 
     def test_offline_and_missing_key_make_no_request(self):
         for client in (LLMClient(self.settings, offline=True), LLMClient(replace(self.settings, api_key=""))):
@@ -520,12 +543,14 @@ class MotivationAppTests(unittest.TestCase):
 
     def test_llm_failure_saves_without_followup(self):
         self.app._observe(self.returned())
-        with (patch.object(self.app.llm, "_request", side_effect=LLMError(MOMENT)),
+        with (patch.object(self.app.llm, "_request", side_effect=LLMError("Kimi HTTP 503")),
               self.assertLogs(main.log, level="INFO") as output):
             self.ui.prompts[-1]["submit"](MOMENT)
             self.app.actions.get(timeout=3)()
-        self.assertIn("启动记录追问生成失败", "\n".join(output.output))
-        self.assertNotIn(MOMENT.splitlines()[0], "\n".join(output.output))
+        logged = "\n".join(output.output)
+        self.assertIn("启动记录追问生成失败", logged)
+        self.assertIn("LLMError: Kimi HTTP 503", logged)
+        self.assertNotIn(MOMENT.splitlines()[0], logged)
         self.assertIn(("启动记录", "已记下（追问生成失败）"), self.ui.notices)
         self.assertEqual(self.ui.followups, [])
         note = (self.folder / "2026-12-07.md").read_text(encoding="utf-8")

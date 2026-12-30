@@ -6,6 +6,7 @@ from itertools import chain, count, islice
 import json
 import logging
 import re
+import time
 from typing import NotRequired, TypedDict
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -344,18 +345,30 @@ class LLMClient:
             credential = "Authorization", f"Bearer {settings.api_key}"
         request = Request(endpoint, data=json.dumps(body, ensure_ascii=False).encode(), headers=headers)
         request.add_unredirected_header(*credential)
-        try:
-            with urlopen(request, timeout=settings.timeout if timeout is None else timeout) as response:
-                data = json.loads(response.read(2 * 1024 * 1024))
-        except HTTPError as exc:
-            with exc:
-                reason = exc.read(4096).decode("utf-8", errors="replace").casefold()
-            image_rejected = bool(frames) and (exc.code in {400, 413, 415, 422} or
-                (exc.code in {403, 404} and any(word in reason for word in ("image", "vision", "multimodal", "图片"))))
-            hint = "，检查 Key、端点、模型和通道权限" if exc.code in {401, 403, 404} else ""
-            raise LLMError(f"Kimi HTTP {exc.code}{hint}", image_rejected=image_rejected) from None
-        except (URLError, OSError, ValueError, HTTPException):
-            raise LLMError("Kimi 连接超时、网络不可用或响应无法解析") from None
+        # 瞬时故障（超时、连接中断、限流、服务端 5xx）重试一两次，避免一次抖动就放弃生成。
+        transient_http = {429, 500, 502, 503, 504}
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=settings.timeout if timeout is None else timeout) as response:
+                    data = json.loads(response.read(2 * 1024 * 1024))
+                break
+            except HTTPError as exc:
+                if attempt < 2 and exc.code in transient_http:
+                    time.sleep(attempt + 1)
+                    continue
+                with exc:
+                    reason = exc.read(4096).decode("utf-8", errors="replace").casefold()
+                image_rejected = bool(frames) and (exc.code in {400, 413, 415, 422} or
+                    (exc.code in {403, 404} and any(word in reason for word in ("image", "vision", "multimodal", "图片"))))
+                hint = "，检查 Key、端点、模型和通道权限" if exc.code in {401, 403, 404} else ""
+                raise LLMError(f"Kimi HTTP {exc.code}{hint}", image_rejected=image_rejected) from None
+            except (URLError, OSError, HTTPException):
+                if attempt < 2:
+                    time.sleep(attempt + 1)
+                    continue
+                raise LLMError("Kimi 连接超时、网络不可用或响应无法解析") from None
+            except ValueError:
+                raise LLMError("Kimi 连接超时、网络不可用或响应无法解析") from None
 
         try:
             output = data["content"] if settings.api_protocol == "anthropic" else data["choices"][0]["message"]["content"]

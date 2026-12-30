@@ -482,7 +482,7 @@ class AppTests(unittest.TestCase):
         private_tab = Event(NOW, NOW + 1, {"title": "SillyTavern", "url": "http://127.0.0.1:8000/?chat=secret",
                                           "incognito": False})
         private = classify(private_window, self.app.settings.rules, private_tab)
-        for mode, calls in (("unrelated", 2), ("timeout", 2), ("offline", 0), ("private", 0)):
+        for mode, calls in (("unrelated", 2), ("timeout", 6), ("offline", 0), ("private", 0)):
             with self.subTest(mode=mode):
                 self.app.llm.offline = mode == "offline"
                 page = private if mode == "private" else replace(PAGE, url=f"https://www.bilibili.com/video/{mode}")
@@ -496,7 +496,8 @@ class AppTests(unittest.TestCase):
                         return model_response('{"same_activity":false}')
                     return model_response('{"question":"测评看到哪段收尾？","suggestions":["看完这一段","现在收尾"]}')
 
-                with patch("llm_client.urlopen", side_effect=respond) as request:
+                with (patch("llm_client.urlopen", side_effect=respond) as request,
+                      patch("llm_client.time")):
                     snapshot = web_snapshot(self.now, page=page, stayed=180)
                     self.app._observe(replace(snapshot, distraction_trace=TRACE + snapshot.distraction_trace))
                     self.assertEqual(request.call_count, calls)

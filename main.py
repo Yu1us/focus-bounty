@@ -1368,7 +1368,7 @@ class App:
 
         def failed(error: Exception) -> None:
             if not finished:
-                log.info("启动记录追问生成失败 | %s，原话 %d 字", type(error).__name__, len(moment))
+                log.warning("启动记录追问生成失败 | %s: %s，原话 %d 字", type(error).__name__, error, len(moment))
                 finish(llm_failed=True)
 
         def submit(text: str) -> None:
